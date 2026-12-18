@@ -1,0 +1,13 @@
+{
+  "name": "esphole-web-tests",
+  "private": true,
+  "description": "Tests of the EspHole web UI (web/*.html|js|css are embedded in the firmware as is).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "mock": "node test/mock_device.mjs 8080"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

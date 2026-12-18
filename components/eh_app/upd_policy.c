@@ -1,0 +1,130 @@
+/* upd_policy.c - see upd_policy.h. */
+#include "upd_policy.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "plat.h"
+
+uint32_t upd_url_hash(const char *url)
+{
+    return plat_crc32(0, url, strlen(url)) | 1u;
+}
+
+bool upd_url_ok(const char *url)
+{
+    return url && strncmp(url, "https://", 8) == 0 && url[8] != '\0';
+}
+
+bool upd_is_redirect(int status)
+{
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+bool upd_check_list(const list_stats_t *ls, uint32_t bytes, uint32_t prev_valid, bool same_url, char *err,
+                    size_t errlen)
+{
+    if (bytes > UPD_MAX_LIST_BYTES) {
+        snprintf(err, errlen, "list too large");
+        return false;
+    }
+    if (bytes == 0 || ls->valid == 0) {
+        snprintf(err, errlen, "no valid domains (%u lines) - not a blocklist?", (unsigned)ls->lines);
+        return false;
+    }
+    if (ls->invalid > ls->valid) {
+        snprintf(err, errlen, "too many invalid lines (%u invalid, %u valid)", (unsigned)ls->invalid,
+                 (unsigned)ls->valid);
+        return false;
+    }
+    if (same_url && prev_valid > 1000 && ls->valid < prev_valid / 4) {
+        snprintf(err, errlen, "list shrank from %u to %u domains - refusing (truncated?)", (unsigned)prev_valid,
+                 (unsigned)ls->valid);
+        return false;
+    }
+    return true;
+}
+
+int upd_changed(int status, const char *etag, const char *last_modified, const cfg_srcmeta_t *m)
+{
+    if (status == 304) {
+        return 0;
+    }
+    if (status != 200) {
+        return -1;
+    }
+    /* Servers that ignore conditional headers: compare the validators. */
+    if ((etag[0] && strcmp(etag, m->etag) == 0) ||
+        (!etag[0] && last_modified[0] && strcmp(last_modified, m->last_modified) == 0)) {
+        return 0;
+    }
+    return 1;
+}
+
+uint32_t upd_backoff_s(uint32_t fails)
+{
+    if (fails == 0) {
+        return 0;
+    }
+    uint32_t shift = fails - 1 > UPD_RETRY_MAX_SHIFT ? UPD_RETRY_MAX_SHIFT : fails - 1;
+    return (uint32_t)UPD_RETRY_BASE_S << shift;
+}
+
+bool upd_heap_ok(size_t freeb, size_t largest)
+{
+    return freeb >= UPD_TLS_MIN_FREE && largest >= UPD_TLS_MIN_BLOCK;
+}
+
+bool upd_lend_cache(size_t want, size_t freeb)
+{
+    return freeb < want + UPD_TLS_HELD + UPD_TLS_RECORD + UPD_STREAM_RESERVE;
+}
+
+size_t upd_pick_arena(size_t want, size_t largest, size_t freeb)
+{
+    size_t a = want;
+    size_t by_block = largest > 4096 ? largest - 4096 : 0;
+    size_t by_free = freeb > UPD_STREAM_RESERVE ? freeb - UPD_STREAM_RESERVE : 0;
+    if (a > by_block) {
+        a = by_block;
+    }
+    if (a > by_free) {
+        a = by_free;
+    }
+    return a;
+}
+
+bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid)
+{
+    if (!db_valid) {
+        return false;
+    }
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        const cfg_source_t *src = &s->sources[i];
+        if (src->enabled) {
+            if (meta[i].url_hash != upd_url_hash(src->url) || meta[i].updated_at == 0) {
+                return false;
+            }
+        } else if (meta[i].url_hash != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t upd_last_good(int64_t db_built_at, const cfg_srcmeta_t meta[EH_MAX_SOURCES], int64_t last_ok)
+{
+    int64_t t = db_built_at;
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        if (meta[i].url_hash && !meta[i].error[0] && meta[i].checked_at > t) {
+            t = meta[i].checked_at;
+        }
+    }
+    return last_ok > t ? last_ok : t;
+}
+
+int64_t upd_next_due(bool db_matches, int64_t last_good, uint16_t interval_h, int64_t retry_at, int64_t now)
+{
+    int64_t due = db_matches ? last_good + (int64_t)interval_h * 3600 : now;
+    return retry_at > due ? retry_at : due;
+}

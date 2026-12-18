@@ -1,0 +1,9 @@
+# EspHole partition table for 4 MB flash (ESP32-C3 SuperMini, ESP32-C3FH4)
+# Name,    Type, SubType,  Offset,   Size
+nvs,       data, nvs,      0x9000,   0x6000
+phy_init,  data, phy,      0xf000,   0x1000
+factory,   app,  factory,  0x10000,  0x140000
+rules,     data, nvs,      0x150000, 0x10000
+coredump,  data, coredump, 0x160000, 0x10000
+bl_a,      data, 0x40,     0x170000, 0x148000
+bl_b,      data, 0x40,     0x2B8000, 0x148000

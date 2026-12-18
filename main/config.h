@@ -1,0 +1,51 @@
+/*
+ * config.h - persistent settings (NVS), versioned.
+ *
+ * NVS partition "nvs", namespace "eh":
+ *   wifi_ssid / wifi_pass  strings (kept across settings format changes)
+ *   admin                  blob  admin_cred_t (PBKDF2-SHA256)
+ *   cfg                    blob  eh_settings_t (version + size checked)
+ *   srcmeta                blob  per-source download metadata
+ *   boots                  u32   boot counter
+ * NVS partition "rules", namespace "rules":
+ *   allow / deny           newline separated rule text
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "dns_engine.h"
+#include "eh_limits.h"
+#include "esp_err.h"
+#include "settings.h" /* eh_settings_t, cfg_source_t, cfg_srcmeta_t */
+
+esp_err_t config_init(void);
+
+void config_defaults(eh_settings_t *s);
+/* Thread-safe copy of the current settings. */
+void config_get(eh_settings_t *out);
+/* Validate, persist and apply.  err receives a message on failure. */
+esp_err_t config_set(const eh_settings_t *in, char *err, size_t errlen);
+bool config_validate(const eh_settings_t *s, char *err, size_t errlen);
+
+bool config_wifi_get(char ssid[33], char pass[65]);
+esp_err_t config_wifi_set(const char *ssid, const char *pass);
+
+bool config_admin_is_set(void);
+bool config_admin_check(const char *password);
+esp_err_t config_admin_set(const char *password);
+
+esp_err_t config_rules_load(void);
+esp_err_t config_rules_save(void);
+
+esp_err_t config_srcmeta_load(cfg_srcmeta_t meta[EH_MAX_SOURCES]);
+esp_err_t config_srcmeta_save(const cfg_srcmeta_t meta[EH_MAX_SOURCES]);
+
+uint32_t config_boot_count(void);
+
+/* Erase settings, credentials, rules and blocklist database. */
+esp_err_t config_factory_reset(void);
+
+/* Push settings into the running services (DNS engine, qlog, ...). */
+void config_apply(const eh_settings_t *s);

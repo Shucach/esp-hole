@@ -1,0 +1,344 @@
+// ui.test.mjs - the real web/index.html + web/app.js in jsdom against the
+// mock device: first-run setup, login + lockout, every page, XSS safety,
+// request bodies sent to the API, 401 handling, and the API contract.
+//   cd web && npm test
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { JSDOM } from 'jsdom';
+import { createMock, mockFetch } from './mock_device.mjs';
+
+const open = [];
+const here = path.dirname(fileURLToPath(import.meta.url));
+const html = readFileSync(path.join(here, '..', 'index.html'), 'utf8');
+const appjs = readFileSync(path.join(here, '..', 'app.js'), 'utf8');
+const contract = JSON.parse(readFileSync(path.join(here, 'api_contract.json'), 'utf8'));
+
+/* ---- helpers ---------------------------------------------------------------- */
+
+function boot(mockOpts = {}, hash = '') {
+  const mock = createMock(mockOpts);
+  const dom = new JSDOM(html.replace(/<script[^>]*><\/script>/g, ''), {
+    url: 'http://esphole.lan/' + hash, runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  w.fetch = mockFetch(mock);
+  w.confirm = () => true;
+  w.prompt = () => 'RESET';
+  w.URL.createObjectURL = () => 'blob:mock';
+  const aclick = w.HTMLAnchorElement.prototype.click;
+  w.HTMLAnchorElement.prototype.click = function () {
+    if (this.download) w.__downloaded = this.download; else aclick.call(this);
+  };
+  /* browsers expose form controls as form.<name>; jsdom does not */
+  for (const f of w.document.forms) {
+    for (const i of f.elements) {
+      if (i.name && !(i.name in f)) Object.defineProperty(f, i.name, { get: () => f.elements.namedItem(i.name) });
+    }
+  }
+  open.push(w);
+  w.eval(appjs);
+  return { dom, w, d: w.document, mock, $: s => w.document.querySelector(s), $$: s => [...w.document.querySelectorAll(s)] };
+}
+
+async function until(fn, what, ms = 2000) {
+  const t0 = Date.now();
+  for (;;) {
+    let v;
+    try { v = fn(); } catch { v = false; }
+    if (v) return v;
+    if (Date.now() - t0 > ms) throw new Error('timeout waiting for ' + what);
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+
+const visible = (ui, id) => !ui.$('#' + id).classList.contains('hidden');
+const submit = (ui, form) => form.dispatchEvent(new ui.w.Event('submit', { cancelable: true, bubbles: true }));
+const lastReq = (ui, method, p) => [...ui.mock.state.requests].reverse().find(r => r.method === method && r.path === p);
+const close = () => {};
+afterEach(async () => {
+  await new Promise(r => setTimeout(r, 100)); /* let in-flight requests settle */
+  while (open.length) open.pop().close();
+});
+
+async function login(ui, pw = 'adminpass') {
+  await until(() => visible(ui, 'p-login'), 'login page');
+  ui.$('#f-login').password.value = pw;
+  submit(ui, ui.$('#f-login'));
+}
+
+function hasPath(obj, p) {
+  const [head, ...rest] = p.split('.');
+  if (head.endsWith('[]')) {
+    const arr = obj[head.slice(0, -2)];
+    if (!Array.isArray(arr)) return false;
+    return rest.length === 0 || arr.every(e => hasPath(e, rest.join('.')));
+  }
+  if (!(head in obj)) return false;
+  return rest.length === 0 || (obj[head] !== null && typeof obj[head] === 'object' && hasPath(obj[head], rest.join('.')));
+}
+
+/* ---- tests -------------------------------------------------------------------- */
+
+test('mock device satisfies the API contract', () => {
+  const mock = createMock();
+  const tok = mock.handle('POST', '/api/login', {}, JSON.stringify({ password: 'adminpass' })).body.token;
+  const h = { authorization: 'Bearer ' + tok };
+  for (const [ep, keys] of Object.entries(contract)) {
+    if (ep.startsWith('_')) continue;
+    const [method, p] = ep.split(' ');
+    const url = p === '/api/check' ? p + '?domain=ads.example.com' : p;
+    const body = method === 'POST' ? JSON.stringify(p === '/api/login' ? { password: 'adminpass' } : {}) : '';
+    const r = mock.handle(method, url, h, body);
+    assert.equal(r.status, 200, ep);
+    for (const k of keys) assert.ok(hasPath(r.body, k), `${ep}: missing ${k}`);
+  }
+});
+
+test('first run: setup page, admin password, Wi-Fi, automatic login', async () => {
+  const ui = boot({ fresh: true });
+  await until(() => visible(ui, 'p-setup'), 'setup page');
+  assert.ok(visible(ui, 'setup-admin'));
+  assert.ok(ui.$('#nav').classList.contains('hidden'));
+  /* Wi-Fi scan: duplicates merged, hostile SSID shown as text */
+  ui.$('#b-scan').click();
+  await until(() => ui.$$('#scan-list li').length === 2, 'scan list');
+  assert.equal(ui.$$('#ssids option').length, 2);
+  assert.equal(ui.$('#scan-list b'), null);
+  ui.$$('#scan-list li')[0].click();
+  const f = ui.$('#f-setup');
+  assert.equal(f.ssid.value, 'HomeNet');
+  /* short password rejected by the device */
+  f.admin_password.value = 'short';
+  f.pass.value = 'wifipass1';
+  submit(ui, f);
+  await until(() => ui.$('#toast').className.includes('err'), 'error toast');
+  assert.match(ui.$('#toast').textContent, /admin password/);
+  f.admin_password.value = 'adminpass2';
+  submit(ui, f);
+  await until(() => lastReq(ui, 'POST', '/api/login'), 'auto login');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/setup').body, { ssid: 'HomeNet', pass: 'wifipass1', admin_password: 'adminpass2' });
+  assert.equal(ui.mock.state.adminPassword, 'adminpass2');
+  await until(() => ui.w.sessionStorage.getItem('eh_token'), 'token stored');
+  await until(() => visible(ui, 'p-dash'), 'dashboard after setup', 4000);
+  close(ui);
+});
+
+test('login: wrong password, lockout after 5 failures, then success', async () => {
+  const ui = boot();
+  await until(() => visible(ui, 'p-login'), 'login page');
+  for (let i = 0; i < 5; i++) {
+    await login(ui, 'wrong');
+    await until(() => ui.mock.state.fails === i + 1, 'failure ' + (i + 1));
+  }
+  await login(ui, 'adminpass');
+  await until(() => /too many attempts/.test(ui.$('#toast').textContent), 'lockout message');
+  assert.ok(visible(ui, 'p-login'));
+  ui.mock.state.lockUntil = 0;
+  await login(ui, 'adminpass');
+  await until(() => visible(ui, 'p-dash'), 'dashboard');
+  assert.ok(!ui.$('#nav').classList.contains('hidden'));
+  assert.equal(ui.$('#f-login').password.value, '', 'password field cleared');
+  close(ui);
+});
+
+test('dashboard: numbers, chart, tables; no HTML injection', async () => {
+  const ui = boot();
+  await login(ui);
+  await until(() => ui.$('#d-total').textContent === '1,234', 'totals');
+  assert.equal(ui.$('#d-blocked').textContent, (30 + 40 + 50).toString());
+  assert.equal(ui.$('#d-pct').textContent, (100 * 120 / 1234).toFixed(1) + '%');
+  assert.equal(ui.$('#d-domains').textContent, '91,974');
+  assert.equal(ui.$('#d-blocking').textContent, 'enabled');
+  assert.ok(ui.$('#d-dbwarn').classList.contains('hidden'));
+  assert.equal(ui.$$('#chart .bar').length, 144);
+  const topText = ui.$('#t-top-dom').textContent;
+  assert.ok(topText.includes('<script>x</script>'));
+  assert.equal(ui.$('#t-top-dom script'), null);
+  assert.match(ui.$('#t-sys').textContent, /HomeNet <5G>/);
+  assert.match(ui.$('#t-sys').textContent, /1h 2m/); /* uptime 3725 s */
+  assert.match(ui.$('#t-up').textContent, /9\.9\.9\.9:5353/);
+  assert.equal(ui.$$('#t-up .st.servfail').length, 1);
+  assert.match(ui.$('#t-dns').textContent, /30% hit rate/);
+  /* pause blocking for 5 minutes */
+  ui.$('[data-pause="300"]').click();
+  await until(() => lastReq(ui, 'POST', '/api/blocking'), 'blocking request');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/blocking').body, { enabled: false, pause: 300 });
+  await until(() => /paused/.test(ui.$('#d-blocking').textContent), 'paused state');
+  ui.$('#b-block-on').click();
+  await until(() => ui.$('#d-blocking').textContent === 'enabled', 'enabled again');
+  close(ui);
+});
+
+test('query log: rows, hostile names as text, paging, filter, allow/block buttons', async () => {
+  const ui = boot({}, '#log');
+  await login(ui);
+  await until(() => visible(ui, 'p-log') && ui.$$('#t-log tbody tr').length === 100, 'first page');
+  assert.ok(!ui.$('#l-more').classList.contains('hidden'));
+  const tbody = ui.$('#t-log tbody');
+  assert.ok(tbody.textContent.includes('<img src=x onerror='));
+  assert.equal(tbody.querySelector('img'), null);
+  assert.equal(ui.w.__xss, undefined);
+  ui.$('#l-more').click();
+  await until(() => ui.$$('#t-log tbody tr').length === 130, 'second page');
+  assert.ok(ui.$('#l-more').classList.contains('hidden'));
+  assert.equal(ui.$('#l-auto').checked, false);
+  assert.equal(new URLSearchParams(lastReq(ui, 'GET', '/api/log').query).get('before'), '31');
+  /* filter */
+  ui.$('#l-filter').value = 'blocked';
+  ui.$('#l-filter').dispatchEvent(new ui.w.Event('change'));
+  await until(() => ui.$$('#t-log tbody tr').length === 44, 'blocked rows');
+  assert.ok(ui.$$('#t-log tbody tr').every(tr => tr.textContent.includes('blocked')));
+  /* Allow button on a blocked row whitelists the name */
+  const row = ui.$$('#t-log tbody tr')[0];
+  const name = row.querySelector('.dom').textContent;
+  row.querySelector('button').click();
+  await until(() => lastReq(ui, 'POST', '/api/rules'), 'rules request');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/rules').body, { list: 'allow', op: 'add', domain: name });
+  /* search box (debounced) */
+  ui.$('#l-q').value = 'host12';
+  ui.$('#l-q').dispatchEvent(new ui.w.Event('input'));
+  await until(() => new URLSearchParams(lastReq(ui, 'GET', '/api/log').query).get('q') === 'host12', 'search request', 3000);
+  close(ui);
+});
+
+test('rules page: list, add, remove, check domain, bulk replace', async () => {
+  const ui = boot({}, '#rules');
+  await login(ui);
+  await until(() => ui.$('#t-deny').textContent.includes('*.tracker.example'), 'rules');
+  const addDeny = ui.$('.add-rule[data-list="deny"]');
+  addDeny.domain.value = '  bad.example.org ';
+  submit(ui, addDeny);
+  await until(() => ui.$('#t-deny').textContent.includes('bad.example.org'), 'added rule');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/rules').body, { list: 'deny', op: 'add', domain: 'bad.example.org' });
+  addDeny.domain.value = 'not valid';
+  submit(ui, addDeny);
+  await until(() => /invalid domain/.test(ui.$('#toast').textContent), 'invalid rule error');
+  /* remove from the allow list */
+  ui.$('#t-allow button').click();
+  await until(() => ui.$('#t-allow').textContent.includes('empty'), 'removed');
+  /* check */
+  const chk = ui.$('#f-check');
+  chk.domain.value = 'ads.example.com';
+  submit(ui, chk);
+  await until(() => ui.$('#check-res').textContent.includes('BLOCKED'), 'check result');
+  assert.equal(lastReq(ui, 'GET', '/api/check').query, '?domain=ads.example.com');
+  /* bulk */
+  ui.$('#bulk-list').value = 'deny';
+  ui.$('#b-bulk-load').click();
+  await until(() => ui.$('#bulk-text').value.includes('*.tracker.example'), 'bulk load');
+  ui.$('#bulk-text').value = 'a.example.com\n*.b.example.com\nbad entry';
+  ui.$('#b-bulk-save').click();
+  await until(() => /2 rules saved, 1 rejected/.test(ui.$('#toast').textContent), 'bulk save');
+  assert.deepEqual(ui.mock.state.rules.deny, ['a.example.com', '*.b.example.com']);
+  close(ui);
+});
+
+test('settings page: fields loaded, typed JSON posted, errors shown', async () => {
+  const ui = boot({}, '#settings');
+  await login(ui);
+  const f = ui.$('#f-settings');
+  await until(() => f.hostname.value === 'esphole', 'settings loaded');
+  assert.equal(f.upstreams.value, '1.1.1.1\n9.9.9.9');
+  assert.equal(f.cache_enabled.checked, true);
+  assert.equal(f.block_mode.value, 'null');
+  await until(() => ui.$('#t-diag').textContent.includes('4 MB'), 'diag');
+  assert.match(ui.$('#wifi-cur').textContent, /HomeNet <5G>/);
+  f.hostname.value = ' dns-2 ';
+  f.upstreams.value = '1.0.0.1, 8.8.8.8:5353\n\n';
+  f.cache_enabled.checked = false;
+  f.block_ttl.value = '30';
+  submit(ui, f);
+  await until(() => lastReq(ui, 'POST', '/api/settings'), 'settings post');
+  const b = lastReq(ui, 'POST', '/api/settings').body;
+  assert.equal(b.hostname, 'dns-2');
+  assert.deepEqual(b.upstreams, ['1.0.0.1', '8.8.8.8:5353']);
+  assert.equal(b.cache_enabled, false);
+  assert.equal(b.block_ttl, 30);
+  assert.equal(typeof b.tx_power, 'number');
+  assert.equal(typeof b.upstream_timeout_ms, 'number');
+  assert.equal(typeof b.static_ip, 'boolean');
+  for (const k of contract['GET /api/settings']) assert.ok(k in b, 'form posts ' + k);
+  await until(() => ui.mock.state.settings.hostname === 'dns-2', 'saved');
+  /* server-side validation error is shown */
+  f.hostname.value = 'Bad_Name';
+  submit(ui, f);
+  await until(() => /hostname/.test(ui.$('#toast').textContent) && ui.$('#toast').className.includes('err'), 'error');
+  /* password change logs out */
+  const pf = ui.$('#f-pass');
+  pf.old.value = 'adminpass';
+  pf.new.value = 'newpassword';
+  submit(ui, pf);
+  await until(() => visible(ui, 'p-login'), 'login after password change');
+  assert.equal(ui.w.sessionStorage.getItem('eh_token'), null);
+  close(ui);
+});
+
+test('lists page: sources, add/save, update now', async () => {
+  const ui = boot({}, '#lists');
+  await login(ui);
+  await until(() => ui.$$('#t-src tbody tr').length === 1, 'sources');
+  assert.match(ui.$('#t-db').textContent, /91,974/);
+  assert.match(ui.$('#t-db').textContent, /previous database kept/);
+  assert.match(ui.$('#u-state').textContent, /next check/);
+  ui.$('#b-src-add').click();
+  ui.$('#b-src-add').click();
+  assert.equal(ui.$$('#t-src tbody tr').length, 3);
+  const row = ui.$$('#t-src tbody tr')[1];
+  const inputs = row.querySelectorAll('input');
+  inputs[1].value = 'Extra';
+  inputs[2].value = 'https://lists.example/ads.txt';
+  row.querySelector('select').value = 'adblock';
+  ui.$('#s-upd-int').value = '12';
+  ui.$('#b-src-save').click();
+  await until(() => lastReq(ui, 'POST', '/api/lists'), 'lists post');
+  const b = lastReq(ui, 'POST', '/api/lists').body;
+  assert.equal(b.sources.length, 2, 'empty row dropped');
+  assert.deepEqual(b.sources[1], { enabled: true, name: 'Extra', url: 'https://lists.example/ads.txt', format: 'adblock', wildcard: false });
+  assert.equal(b.update_interval_h, 12);
+  await until(() => ui.$$('#t-src tbody tr').length === 2, 'reloaded');
+  await until(() => ui.$$('#t-src tbody tr')[1].textContent.includes('error: HTTP 404'), 'meta error shown');
+  /* more than 4 sources is refused in the UI */
+  ui.$('#b-src-add').click();
+  ui.$('#b-src-add').click();
+  ui.$('#b-src-add').click();
+  assert.equal(ui.$$('#t-src tbody tr').length, 4);
+  assert.match(ui.$('#toast').textContent, /At most 4/);
+  ui.$('#b-update-force').click();
+  await until(() => ui.mock.state.updates === 1, 'update started');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/update').body, { force: true });
+  close(ui);
+});
+
+test('expired session: any 401 brings back the login page', async () => {
+  const ui = boot({}, '#settings');
+  await login(ui);
+  await until(() => visible(ui, 'p-settings'), 'settings');
+  ui.mock.state.tokens.clear();
+  ui.$('#b-flush').click();
+  await until(() => visible(ui, 'p-login'), 'login page');
+  assert.equal(ui.w.sessionStorage.getItem('eh_token'), null);
+  close(ui);
+});
+
+test('export / import and logout', async () => {
+  const ui = boot({}, '#settings');
+  await login(ui);
+  await until(() => visible(ui, 'p-settings'), 'settings');
+  ui.$('#b-export').click();
+  await until(() => ui.w.__downloaded === 'esphole-config.json' || ui.$('#toast').className.includes('err'), 'download');
+  assert.equal(ui.w.__downloaded, 'esphole-config.json', ui.$('#toast').textContent);
+  /* import: file input change */
+  const file = new File([JSON.stringify({ esphole_export: 'x', rules: { allow: ['i.example.com'], deny: [] } })],
+    'cfg.json', { type: 'application/json' });
+  const inp = ui.$('#f-import');
+  Object.defineProperty(inp, 'files', { value: [file], configurable: true });
+  inp.dispatchEvent(new ui.w.Event('change'));
+  await until(() => ui.mock.state.rules.allow[0] === 'i.example.com', 'imported');
+  ui.$('#logout').click();
+  await until(() => visible(ui, 'p-login'), 'logged out');
+  assert.equal(ui.mock.state.tokens.size, 0);
+  close(ui);
+});

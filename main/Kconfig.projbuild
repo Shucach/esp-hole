@@ -1,0 +1,40 @@
+menu "EspHole board and setup"
+
+    config EH_LED_GPIO
+        int "Status LED GPIO (-1 = none)"
+        range -1 48
+        default 8
+        help
+            ESP32-C3 SuperMini: blue LED on GPIO8, active low.
+
+    config EH_LED_ACTIVE_LOW
+        bool "Status LED is active low"
+        default y
+
+    config EH_BUTTON_GPIO
+        int "Button GPIO (-1 = none)"
+        range -1 48
+        default 9
+        help
+            ESP32-C3 SuperMini: BOOT button on GPIO9 (active low).
+            Hold 3 s: start setup access point.  Hold 10 s: factory reset.
+
+    config EH_SETUP_AP_PASSWORD
+        string "Setup access point password (WPA2, >= 8 chars)"
+        default "esphole-setup"
+
+    config EH_DEFAULT_TX_POWER_QDBM
+        int "Default Wi-Fi TX power (0.25 dBm units)"
+        range 8 84
+        default 34
+        help
+            34 = 8.5 dBm.  Many ESP32-C3 SuperMini boards have a poorly
+            matched antenna and only connect reliably at reduced TX power.
+            Can be changed at runtime in Settings.
+
+    config EH_PBKDF2_ITERATIONS
+        int "PBKDF2 iterations for the admin password hash"
+        range 1000 100000
+        default 4096
+
+endmenu

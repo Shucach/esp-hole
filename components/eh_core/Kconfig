@@ -1,0 +1,53 @@
+menu "EspHole resource limits"
+
+    config EH_DNS_MAX_PENDING
+        int "Concurrent upstream DNS transactions"
+        range 8 256
+        default 48
+        help
+            Size of the pending query table. ~210 bytes each.
+
+    config EH_CACHE_SMALL_SLOTS
+        int "DNS cache: 128-byte slots"
+        range 8 2048
+        default 96
+
+    config EH_CACHE_MEDIUM_SLOTS
+        int "DNS cache: 256-byte slots"
+        range 4 1024
+        default 48
+
+    config EH_CACHE_LARGE_SLOTS
+        int "DNS cache: 512-byte slots"
+        range 2 512
+        default 16
+
+    config EH_QLOG_ENTRIES
+        int "Query log entries kept in RAM"
+        range 0 5000
+        default 200
+
+    config EH_RULES_MAX
+        int "Max rules per user list (whitelist / blacklist)"
+        range 16 4096
+        default 256
+
+    config EH_MAX_SOURCES
+        int "Max blocklist sources"
+        range 1 8
+        default 4
+
+    config EH_RATELIMIT_CLIENTS
+        int "Clients tracked by the rate limiter"
+        range 4 256
+        default 32
+
+    config EH_BUILD_ARENA_KB
+        int "RAM arena for blocklist sorting (KB, upper bound)"
+        range 16 72
+        default 64
+        help
+            The updater uses at most this much, less if the heap is tight.
+            Bigger arena -> fewer sorted runs -> slightly smaller database.
+
+endmenu

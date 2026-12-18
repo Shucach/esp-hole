@@ -1,0 +1,799 @@
+/* test_app.c - application logic of components/eh_app: JSON writer,
+ * settings (defaults, validation, JSON round trip), address parsing, LAN
+ * check, web sessions and login lockout, updater policy, button/LED logic. */
+#include <arpa/inet.h>
+
+#include "auth.h"
+#include "cJSON.h"
+#include "jw.h"
+#include "netutil.h"
+#include "settings.h"
+#include "test.h"
+#include "ui_logic.h"
+#include "upd_policy.h"
+
+/* ---- JSON writer into a buffer ------------------------------------------ */
+
+typedef struct {
+    char *buf;
+    size_t len, cap;
+    int calls;
+    int fail_after; /* sink fails from this call on (0 = never) */
+} sbuf_t;
+
+static int sb_sink(void *ctx, const char *d, size_t n)
+{
+    sbuf_t *b = ctx;
+    b->calls++;
+    if (b->fail_after && b->calls >= b->fail_after) {
+        return -1;
+    }
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2;
+        b->buf = realloc(b->buf, b->cap);
+    }
+    memcpy(b->buf + b->len, d, n);
+    b->len += n;
+    b->buf[b->len] = 0;
+    return 0;
+}
+
+static jw_t s_w;
+
+static void wbegin(sbuf_t *b)
+{
+    memset(b, 0, sizeof(*b));
+    jw_init(&s_w, sb_sink, b);
+    jw_open(&s_w, NULL, '{');
+}
+
+static const char *wend(sbuf_t *b)
+{
+    jw_close(&s_w, '}');
+    jw_flush(&s_w);
+    return b->buf ? b->buf : "";
+}
+
+static void t_jw(void)
+{
+    sbuf_t b;
+    wbegin(&b);
+    jw_str(&s_w, "s", "a\"b\\c\n<script>\x01\x7f");
+    jw_int(&s_w, "i", -42);
+    jw_num(&s_w, "n", 2.5);
+    jw_bool(&s_w, "t", true);
+    jw_bool(&s_w, "f", false);
+    jw_str(&s_w, "null", NULL);
+    jw_ip(&s_w, "ip", inet_addr("192.168.1.2"));
+    jw_ip(&s_w, "noip", 0);
+    jw_open(&s_w, "arr", '[');
+    jw_int(&s_w, NULL, 1);
+    jw_open(&s_w, NULL, '{');
+    jw_str(&s_w, "k", "v");
+    jw_close(&s_w, '}');
+    jw_open(&s_w, NULL, '[');
+    jw_close(&s_w, ']');
+    jw_close(&s_w, ']');
+    const char *out = wend(&b);
+    CHECK_EQ_STR(out, "{\"s\":\"a\\\"b\\\\c\\u000a\\u003cscript\\u003e\\u0001\\u007f\",\"i\":-42,\"n\":2.50,"
+                      "\"t\":true,\"f\":false,\"null\":\"\",\"ip\":\"192.168.1.2\",\"noip\":\"\","
+                      "\"arr\":[1,{\"k\":\"v\"},[]]}");
+    cJSON *j = cJSON_Parse(out);
+    CHECK(j != NULL);
+    CHECK_EQ_STR(json_str(j, "s"), "a\"b\\c\n<script>\x01\x7f");
+    cJSON_Delete(j);
+    free(b.buf);
+
+    /* large output is streamed in chunks and stays valid JSON */
+    wbegin(&b);
+    jw_open(&s_w, "list", '[');
+    for (int i = 0; i < 500; i++) {
+        jw_str(&s_w, NULL, "0123456789abcdef0123456789");
+    }
+    jw_close(&s_w, ']');
+    out = wend(&b);
+    CHECK(b.calls > 10);
+    j = cJSON_Parse(out);
+    CHECK(j != NULL);
+    CHECK_EQ_INT(cJSON_GetArraySize(cJSON_GetObjectItem(j, "list")), 500);
+    cJSON_Delete(j);
+    free(b.buf);
+
+    /* a failing sink stops output and reports the error */
+    wbegin(&b);
+    b.fail_after = 2;
+    for (int i = 0; i < 300; i++) {
+        jw_str(&s_w, "k", "0123456789012345678901234567890123456789");
+    }
+    wend(&b);
+    CHECK(s_w.err != 0);
+    CHECK_EQ_INT(b.calls, 2);
+    free(b.buf);
+
+    /* nesting deeper than the limit does not overflow */
+    wbegin(&b);
+    for (int i = 0; i < JW_MAX_DEPTH + 5; i++) {
+        jw_open(&s_w, NULL, '[');
+    }
+    for (int i = 0; i < JW_MAX_DEPTH + 5; i++) {
+        jw_close(&s_w, ']');
+    }
+    wend(&b);
+    CHECK_EQ_INT(s_w.depth, 0);
+    free(b.buf);
+}
+
+/* ---- settings ------------------------------------------------------------ */
+
+static eh_settings_t S;
+
+static bool valid(const char *expect_err_part)
+{
+    char err[200] = "";
+    bool ok = settings_validate(&S, inet_addr("192.168.1.2"), inet_addr("192.168.1.1"), err, sizeof(err));
+    if (expect_err_part) {
+        if (ok || !strstr(err, expect_err_part)) {
+            fprintf(stderr, "  expected error containing \"%s\", got \"%s\"\n", expect_err_part, ok ? "(ok)" : err);
+            return false;
+        }
+        return true;
+    }
+    if (!ok) {
+        fprintf(stderr, "  unexpected error: %s\n", err);
+    }
+    return ok;
+}
+
+#define BAD(stmt, part)                    \
+    do {                                   \
+        settings_defaults(&S, 34);         \
+        stmt;                              \
+        CHECK(valid(part));                \
+    } while (0)
+
+#define GOOD(stmt)                         \
+    do {                                   \
+        settings_defaults(&S, 34);         \
+        stmt;                              \
+        CHECK(valid(NULL));                \
+    } while (0)
+
+static void t_settings_validate(void)
+{
+    settings_defaults(&S, 34);
+    CHECK(valid(NULL));
+    CHECK_EQ_INT(S.version, EH_SETTINGS_VERSION);
+    CHECK_EQ_INT(S.size, sizeof(S));
+    CHECK_EQ_STR(S.hostname, "esphole");
+    CHECK_EQ_INT(S.tx_power_qdbm, 34);
+    CHECK_EQ_INT(S.update_interval_h, 24);
+    CHECK(S.sources[0].enabled);
+    CHECK(upd_url_ok(S.sources[0].url));
+    CHECK(settings_validate(&S, 0, 0, NULL, 0));
+
+    BAD(strcpy(S.hostname, ""), "hostname");
+    BAD(strcpy(S.hostname, "Upper"), "hostname");
+    BAD(strcpy(S.hostname, "-x"), "hostname");
+    BAD(strcpy(S.hostname, "x-"), "hostname");
+    BAD(strcpy(S.hostname, "a.b"), "hostname");
+    BAD(memset(S.hostname, 'a', 32), "hostname");
+    GOOD(strcpy(S.hostname, "dns-1"));
+    BAD(S.tx_power_qdbm = 7, "tx power");
+    BAD(S.tx_power_qdbm = 85, "tx power");
+    GOOD(S.tx_power_qdbm = 8);
+    GOOD(S.tx_power_qdbm = 84);
+    BAD(S.update_interval_h = 0, "interval");
+    BAD(S.update_interval_h = 169, "interval");
+    BAD(S.tz[0] = 0, "time zone");
+    BAD(strcpy(S.tz, "has space"), "time zone");
+    BAD(memset(S.tz, 'A', sizeof(S.tz)), "time zone");
+    BAD(strcpy(S.ntp[0], "bad\x01"), "NTP");
+    BAD((S.ntp[0][0] = 0, S.ntp[1][0] = 0), "at least one NTP");
+    GOOD(S.ntp[0][0] = 0);
+
+    /* static IP */
+#define STATIC(ip_, mask_, gw_) (S.static_ip = 1, S.ip = inet_addr(ip_), S.mask = inet_addr(mask_), S.gw = inet_addr(gw_))
+    GOOD(STATIC("192.168.1.50", "255.255.255.0", "192.168.1.1"));
+    GOOD(STATIC("10.0.5.5", "255.255.0.0", "10.0.0.1"));
+    BAD(STATIC("192.168.1.50", "255.0.255.0", "192.168.1.1"), "netmask");
+    BAD(STATIC("192.168.1.50", "0.0.0.0", "192.168.1.1"), "netmask");
+    BAD(STATIC("0.0.0.0", "255.255.255.0", "192.168.1.1"), "invalid address");
+    BAD(STATIC("192.168.1.50", "255.255.255.0", "0.0.0.0"), "invalid address");
+    BAD(STATIC("192.168.1.0", "255.255.255.0", "192.168.1.1"), "network/broadcast");
+    BAD(STATIC("192.168.1.255", "255.255.255.0", "192.168.1.1"), "network/broadcast");
+    BAD(STATIC("192.168.1.50", "255.255.255.0", "192.168.2.1"), "gateway is not");
+    BAD(STATIC("192.168.1.1", "255.255.255.0", "192.168.1.1"), "equals the gateway");
+    GOOD((STATIC("192.168.1.50", "255.255.255.0", "192.168.1.1"), S.static_ip = 0, S.ip = 0)); /* ignored when off */
+
+    /* upstreams */
+    BAD(memset(S.dns.upstream, 0, sizeof(S.dns.upstream)), "at least one upstream");
+    BAD(S.dns.upstream[0].ip = inet_addr("127.0.0.1"), "invalid address");
+    BAD(S.dns.upstream[0].ip = inet_addr("224.0.0.1"), "invalid address");
+    BAD(S.dns.upstream[0].ip = inet_addr("255.255.255.255"), "invalid address");
+    BAD(S.dns.upstream[1].ip = inet_addr("0.1.2.3"), "upstream 2");
+    BAD(S.dns.upstream[0].ip = inet_addr("192.168.1.2"), "DNS loop");
+    BAD(S.dns.upstream[0].ip = inet_addr("192.168.1.1"), "router");
+    BAD((STATIC("192.168.7.9", "255.255.255.0", "192.168.7.1"), S.dns.upstream[0].ip = inet_addr("192.168.7.9")),
+        "DNS loop");
+    BAD((STATIC("192.168.7.9", "255.255.255.0", "192.168.7.1"), S.dns.upstream[0].ip = inet_addr("192.168.7.1")),
+        "router");
+    BAD(S.dns.upstream[0].port = 0, "port 0");
+    GOOD(S.dns.upstream[0].ip = inet_addr("192.168.1.53")); /* a LAN resolver is fine */
+    /* the router check needs a known address: own_gw 0 = unknown */
+    settings_defaults(&S, 34);
+    S.dns.upstream[0].ip = inet_addr("192.168.1.1");
+    CHECK(settings_validate(&S, 0, 0, NULL, 0));
+
+    /* DNS ranges */
+    BAD(S.dns.block_mode = 4, "DNS option");
+    BAD(S.dns.block_ttl = 86401, "DNS option");
+    BAD(S.dns.cache_max_ttl = 604801, "DNS option");
+    BAD(S.dns.cache_neg_ttl = 86401, "DNS option");
+    BAD(S.dns.upstream_timeout_ms = 199, "DNS option");
+    BAD(S.dns.upstream_timeout_ms = 4001, "DNS option");
+    BAD(S.dns.rl_window_s = 3601, "DNS option");
+    BAD((S.dns.rl_queries = 10, S.dns.rl_window_s = 0), "DNS option");
+    GOOD((S.dns.rl_queries = 0, S.dns.rl_window_s = 0));
+    BAD(strcpy(S.dns.local_domain, "a b"), "local domain");
+    GOOD(S.dns.local_domain[0] = 0);
+
+    /* sources */
+    BAD(strcpy(S.sources[1].url, "http://insecure.example/list"), "https");
+    BAD(strcpy(S.sources[1].url, "https://"), "https");
+    BAD(S.sources[1].enabled = 1, "URL is empty");
+    BAD(S.sources[0].format = 4, "format");
+    BAD(strcpy(S.sources[0].name, "tab\there"), "invalid characters");
+    BAD(strcpy(S.sources[0].url, "https://x.example/a b"), "invalid characters");
+    GOOD(strcpy(S.sources[0].name, "with space"));
+    GOOD(S.sources[0].enabled = 0);
+    char err[8];
+    settings_defaults(&S, 34);
+    S.hostname[0] = 0;
+    CHECK(!settings_validate(&S, 0, 0, err, sizeof(err))); /* short error buffer */
+    CHECK_EQ_INT(strlen(err), 7);
+
+    /* source signature */
+    settings_defaults(&S, 34);
+    uint32_t sig = settings_sources_sig(&S);
+    S.hostname[0] = 'x';
+    CHECK_EQ_INT(settings_sources_sig(&S), sig);
+    S.sources[0].wildcard = 1;
+    CHECK(settings_sources_sig(&S) != sig);
+
+    CHECK_EQ_STR(settings_block_mode_name(BLOCK_MODE_IP), "ip");
+    CHECK_EQ_STR(settings_format_name(LIST_FMT_ADBLOCK), "adblock");
+}
+
+static char *settings_to_json(const eh_settings_t *s, bool sources, const cfg_srcmeta_t *meta)
+{
+    sbuf_t b;
+    wbegin(&b);
+    settings_write_json(&s_w, s);
+    if (sources) {
+        settings_write_sources(&s_w, s, meta);
+    }
+    wend(&b);
+    return b.buf;
+}
+
+static bool from_json(const char *txt, eh_settings_t *s, char *err, size_t errlen)
+{
+    cJSON *j = cJSON_Parse(txt);
+    if (!j) {
+        snprintf(err, errlen, "parse error");
+        return false;
+    }
+    bool ok = settings_from_json(j, s, err, errlen);
+    cJSON_Delete(j);
+    return ok;
+}
+
+static bool json_err(const char *txt, const char *part)
+{
+    eh_settings_t s;
+    char err[200] = "";
+    settings_defaults(&s, 34);
+    bool ok = from_json(txt, &s, err, sizeof(err));
+    if (ok || !strstr(err, part)) {
+        fprintf(stderr, "  %s: expected error \"%s\", got \"%s\"\n", txt, part, ok ? "(ok)" : err);
+        return false;
+    }
+    return true;
+}
+
+static void t_settings_json(void)
+{
+    /* round trip: every field written is read back identically */
+    eh_settings_t a, b;
+    settings_defaults(&a, 34);
+    strcpy(a.hostname, "dns1");
+    strcpy(a.dns.local_domain, "home.arpa");
+    a.static_ip = 1;
+    a.ip = inet_addr("192.168.1.50");
+    a.mask = inet_addr("255.255.255.0");
+    a.gw = inet_addr("192.168.1.1");
+    a.tx_power_qdbm = 60;
+    a.dns.upstream[0].ip = inet_addr("1.0.0.1");
+    a.dns.upstream[0].port = 5353;
+    a.dns.upstream[1].ip = inet_addr("8.8.8.8");
+    a.dns.upstream[1].port = 53;
+    a.dns.upstream[2].ip = inet_addr("9.9.9.10");
+    a.dns.upstream[2].port = 53;
+    a.dns.block_mode = BLOCK_MODE_IP;
+    a.dns.block_ip4 = inet_addr("192.168.1.99");
+    net_parse_ip6("fd00::99", a.dns.block_ip6);
+    a.dns.block_ttl = 30;
+    a.dns.cache_enabled = false;
+    a.dns.cache_max_ttl = 3600;
+    a.dns.cache_neg_ttl = 60;
+    a.dns.serve_stale = false;
+    a.dns.block_canary = false;
+    a.dns.bogus_priv = false;
+    a.dns.local_only = false;
+    a.dns.cname_inspect = false;
+    a.dns.tcp_enabled = false;
+    a.dns.rl_queries = 77;
+    a.dns.rl_window_s = 30;
+    a.dns.upstream_timeout_ms = 900;
+    a.qlog_enabled = 0;
+    a.update_enabled = 0;
+    a.update_interval_h = 6;
+    strcpy(a.ntp[0], "ntp.example");
+    strcpy(a.ntp[1], "");
+    strcpy(a.tz, "UTC0");
+    strcpy(a.sources[1].name, "Second <list>");
+    strcpy(a.sources[1].url, "https://lists.example/ads.txt");
+    a.sources[1].enabled = 1;
+    a.sources[1].format = LIST_FMT_ADBLOCK;
+    a.sources[1].wildcard = 1;
+    char *txt = settings_to_json(&a, true, NULL);
+    CHECK(strstr(txt, "\"upstreams\":[\"1.0.0.1:5353\",\"8.8.8.8\",\"9.9.9.10\"]") != NULL);
+    CHECK(strstr(txt, "\"block_mode\":\"ip\"") != NULL);
+    CHECK(strstr(txt, "\"tx_power\":15.00") != NULL);
+    CHECK(strstr(txt, "\\u003clist\\u003e") != NULL);
+    CHECK(strstr(txt, "\"meta\"") == NULL);
+    settings_defaults(&b, 34);
+    char err[200] = "";
+    CHECK(from_json(txt, &b, err, sizeof(err)));
+    b.blocking_enabled = a.blocking_enabled; /* not part of the settings form */
+    CHECK(memcmp(&a, &b, sizeof(a)) == 0);
+    if (memcmp(&a, &b, sizeof(a)) != 0) {
+        const uint8_t *pa = (const uint8_t *)&a, *pb = (const uint8_t *)&b;
+        for (size_t i = 0; i < sizeof(a); i++) {
+            if (pa[i] != pb[i]) {
+                fprintf(stderr, "  first difference at byte %zu\n", i);
+                break;
+            }
+        }
+    }
+    CHECK(settings_validate(&b, 0, 0, err, sizeof(err)));
+    free(txt);
+
+    /* sources with metadata */
+    cfg_srcmeta_t meta[EH_MAX_SOURCES];
+    memset(meta, 0, sizeof(meta));
+    meta[0].valid = 1234;
+    strcpy(meta[0].error, "HTTP 404");
+    txt = settings_to_json(&a, true, meta);
+    cJSON *j = cJSON_Parse(txt);
+    CHECK(j != NULL);
+    const cJSON *srcs = cJSON_GetObjectItem(j, "sources");
+    CHECK_EQ_INT(cJSON_GetArraySize(srcs), 2);
+    const cJSON *m0 = cJSON_GetObjectItem(cJSON_GetArrayItem(srcs, 0), "meta");
+    double d = 0;
+    CHECK(json_num(m0, "valid", &d) && d == 1234);
+    CHECK_EQ_STR(json_str(m0, "error"), "HTTP 404");
+    cJSON_Delete(j);
+    free(txt);
+
+    /* partial update: absent members keep their values */
+    settings_defaults(&b, 34);
+    CHECK(from_json("{\"hostname\":\"x1\",\"cache_enabled\":false}", &b, err, sizeof(err)));
+    CHECK_EQ_STR(b.hostname, "x1");
+    CHECK(!b.dns.cache_enabled);
+    CHECK(b.dns.upstream[0].ip != 0);
+    CHECK(b.sources[0].enabled);
+    /* empty strings clear addresses, empty upstream entries are skipped */
+    CHECK(from_json("{\"upstreams\":[\"\",\"9.9.9.9\"],\"block_ip4\":\"\",\"block_ip6\":\"\"}", &b, err, sizeof(err)));
+    CHECK_EQ_INT(b.dns.upstream[0].ip, inet_addr("9.9.9.9"));
+    CHECK_EQ_INT(b.dns.upstream[1].ip, 0);
+    CHECK_EQ_INT(b.dns.block_ip4, 0);
+    /* source defaults: missing name gets "list N", format auto */
+    CHECK(from_json("{\"sources\":[{\"url\":\"https://a.example/x\",\"enabled\":true}]}", &b, err, sizeof(err)));
+    CHECK_EQ_STR(b.sources[0].name, "list 1");
+    CHECK_EQ_INT(b.sources[0].format, LIST_FMT_AUTO);
+    CHECK(b.sources[0].enabled);
+    CHECK(!b.sources[1].url[0]);
+    CHECK(from_json("{\"sources\":[]}", &b, err, sizeof(err)));
+    CHECK(!b.sources[0].url[0]);
+
+    /* errors */
+    CHECK(json_err("[]", "object expected"));
+    CHECK(json_err("{\"hostname\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", "hostname is too long"));
+    CHECK(json_err("{\"ip\":\"1.2.3\"}", "invalid IP"));
+    CHECK(json_err("{\"mask\":\"x\"}", "netmask"));
+    CHECK(json_err("{\"gw\":\"300.1.1.1\"}", "gateway"));
+    CHECK(json_err("{\"tx_power\":66}", "tx power"));
+    CHECK(json_err("{\"tx_power\":1}", "tx power"));
+    CHECK(json_err("{\"upstreams\":\"1.1.1.1\"}", "must be an array"));
+    CHECK(json_err("{\"upstreams\":[\"1.1.1.1\",\"1.0.0.1\",\"8.8.8.8\",\"8.8.4.4\"]}", "at most"));
+    CHECK(json_err("{\"upstreams\":[\"1.1.1.1:0\"]}", "invalid upstream"));
+    CHECK(json_err("{\"upstreams\":[\"1.1.1.1:99999\"]}", "invalid upstream"));
+    CHECK(json_err("{\"upstreams\":[\"1.1.1.1:53x\"]}", "invalid upstream"));
+    CHECK(json_err("{\"upstreams\":[\"dns.google\"]}", "invalid upstream"));
+    CHECK(json_err("{\"block_mode\":\"refuse\"}", "block_mode"));
+    CHECK(json_err("{\"block_ip4\":\"::1\"}", "block_ip4"));
+    CHECK(json_err("{\"block_ip6\":\"1.2.3.4\"}", "block_ip6"));
+    CHECK(json_err("{\"block_ttl\":-1}", "block_ttl out of range"));
+    CHECK(json_err("{\"cache_max_ttl\":1e12}", "cache_max_ttl out of range"));
+    CHECK(json_err("{\"update_interval_h\":0}", "interval"));
+    CHECK(json_err("{\"update_interval_h\":200}", "interval"));
+    CHECK(json_err("{\"sources\":{}}", "array"));
+    CHECK(json_err("{\"sources\":[1]}", "object expected"));
+    CHECK(json_err("{\"sources\":[{},{},{},{},{}]}", "at most"));
+    CHECK(json_err("{\"sources\":[{\"format\":\"csv\"}]}", "unknown format"));
+    CHECK(json_err("{\"sources\":[{\"url\":\"https://x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+                   "url is too long"));
+    /* wrong JSON types are ignored (left unchanged) */
+    settings_defaults(&b, 34);
+    CHECK(from_json("{\"hostname\":5,\"cache_enabled\":\"no\",\"block_ttl\":\"9\"}", &b, err, sizeof(err)));
+    CHECK_EQ_STR(b.hostname, "esphole");
+    CHECK(b.dns.cache_enabled);
+    CHECK_EQ_INT(b.dns.block_ttl, 2);
+}
+
+/* ---- netutil -------------------------------------------------------------- */
+
+static void t_net(void)
+{
+    uint32_t ip;
+    dns_upstream_t u;
+    char b[32];
+    CHECK(net_parse_ip4("10.1.2.3", &ip) && ip == inet_addr("10.1.2.3"));
+    CHECK(!net_parse_ip4("10.1.2", &ip));
+    CHECK(!net_parse_ip4("10.1.2.3 ", &ip));
+    CHECK(!net_parse_ip4(NULL, &ip));
+    uint8_t a6[16];
+    CHECK(net_parse_ip6("::1", a6) && a6[15] == 1);
+    CHECK(!net_parse_ip6("1.2.3.4", a6));
+    CHECK(!net_parse_ip6(NULL, a6));
+
+    CHECK(net_parse_upstream("1.1.1.1", &u) && u.ip == inet_addr("1.1.1.1") && u.port == 53);
+    CHECK(net_parse_upstream("1.1.1.1:5353", &u) && u.port == 5353);
+    CHECK(net_parse_upstream("1.1.1.1:65535", &u) && u.port == 65535);
+    CHECK(!net_parse_upstream("1.1.1.1:", &u));
+    CHECK(!net_parse_upstream("1.1.1.1:0", &u));
+    CHECK(!net_parse_upstream("1.1.1.1:65536", &u));
+    CHECK(!net_parse_upstream("1.1.1.1:123456", &u));
+    CHECK(!net_parse_upstream("1.1.1.1:5x", &u));
+    CHECK(!net_parse_upstream("1.1.1.1:-1", &u));
+    CHECK(!net_parse_upstream("one.one.one.one", &u));
+    CHECK(!net_parse_upstream("", &u));
+    CHECK(!net_parse_upstream(NULL, &u));
+    CHECK(!net_parse_upstream("111.111.111.111:53535353", &u));
+    u.ip = inet_addr("9.9.9.9");
+    u.port = 53;
+    CHECK_EQ_INT(net_format_upstream(&u, b, sizeof(b)), 7);
+    CHECK_EQ_STR(b, "9.9.9.9");
+    u.port = 0;
+    net_format_upstream(&u, b, sizeof(b));
+    CHECK_EQ_STR(b, "9.9.9.9");
+    u.port = 853;
+    net_format_upstream(&u, b, sizeof(b));
+    CHECK_EQ_STR(b, "9.9.9.9:853");
+    CHECK_EQ_STR(net_ip4_str(inet_addr("1.2.3.4"), b), "1.2.3.4");
+
+    uint32_t ap = inet_addr("192.168.4.1");
+    dns_engine_set_netinfo(inet_addr("203.0.113.10"), inet_addr("255.255.255.0"), inet_addr("203.0.113.1"));
+    CHECK(net_client_is_lan4(inet_addr("192.168.0.20"), ap));
+    CHECK(net_client_is_lan4(inet_addr("10.0.0.5"), 0));
+    CHECK(net_client_is_lan4(inet_addr("203.0.113.99"), ap)); /* own (public) subnet */
+    CHECK(!net_client_is_lan4(inet_addr("8.8.8.8"), ap));
+    CHECK(!net_client_is_lan4(inet_addr("8.8.8.8"), 0));
+    CHECK(net_client_is_lan4(inet_addr("192.168.4.77"), ap));
+    CHECK(net_client_is_lan4(inet_addr("44.1.1.7"), inet_addr("44.1.1.1"))); /* odd AP subnet */
+    uint8_t v6[16];
+    net_parse_ip6("fe80::1234", v6);
+    CHECK(net_client_is_lan6(v6, ap));
+    net_parse_ip6("fd12:3456::1", v6);
+    CHECK(net_client_is_lan6(v6, ap));
+    net_parse_ip6("fc00::1", v6);
+    CHECK(net_client_is_lan6(v6, ap));
+    net_parse_ip6("2001:db8::1", v6);
+    CHECK(!net_client_is_lan6(v6, ap));
+    net_parse_ip6("fec0::1", v6); /* deprecated site-local: not accepted */
+    CHECK(!net_client_is_lan6(v6, ap));
+    net_parse_ip6("::ffff:192.168.1.9", v6);
+    CHECK(net_client_is_lan6(v6, ap));
+    net_parse_ip6("::ffff:8.8.8.8", v6);
+    CHECK(!net_client_is_lan6(v6, ap));
+    dns_engine_set_netinfo(inet_addr("192.168.1.2"), inet_addr("255.255.255.0"), inet_addr("192.168.1.1"));
+}
+
+/* ---- sessions and login lockout ------------------------------------------- */
+
+static void t_auth(void)
+{
+    auth_init();
+    char t1[AUTH_TOKEN_LEN + 1], t2[AUTH_TOKEN_LEN + 1], hdr[64];
+    uint32_t now = 1000;
+    CHECK(!auth_session_check("", now, false));
+    CHECK(!auth_session_check(NULL, now, false));
+    auth_session_new(t1, now);
+    CHECK_EQ_INT(strlen(t1), AUTH_TOKEN_LEN);
+    for (int i = 0; i < AUTH_TOKEN_LEN; i++) {
+        CHECK((t1[i] >= '0' && t1[i] <= '9') || (t1[i] >= 'a' && t1[i] <= 'f'));
+    }
+    auth_session_new(t2, now);
+    CHECK(strcmp(t1, t2) != 0);
+    snprintf(hdr, sizeof(hdr), "Bearer %s", t1);
+    CHECK(auth_session_check(hdr, now, false));
+    CHECK(auth_session_check(t1, now, false));
+    char wrong[AUTH_TOKEN_LEN + 1];
+    strcpy(wrong, t1);
+    wrong[0] = wrong[0] == 'a' ? 'b' : 'a';
+    CHECK(!auth_session_check(wrong, now, false));
+    char prefix[16];
+    memcpy(prefix, t1, 15);
+    prefix[15] = 0;
+    CHECK(!auth_session_check(prefix, now, false)); /* no prefix matches */
+    CHECK(!auth_session_check("Bearer ", now, false));
+
+    /* idle timeout; touching extends it */
+    CHECK(auth_session_check(t1, now + AUTH_IDLE_S - 1, true));
+    CHECK(auth_session_check(t1, now + 2 * AUTH_IDLE_S - 2, false));
+    CHECK(!auth_session_check(t1, now + 2 * AUTH_IDLE_S, false));
+    CHECK(!auth_session_check(t2, now + AUTH_IDLE_S, false));
+
+    /* logout */
+    auth_init();
+    auth_session_new(t1, now);
+    auth_session_new(t2, now);
+    snprintf(hdr, sizeof(hdr), "Bearer %s", t1);
+    auth_session_end(hdr);
+    auth_session_end("");
+    auth_session_end(NULL);
+    CHECK(!auth_session_check(t1, now, false));
+    CHECK(auth_session_check(t2, now, false));
+    auth_session_drop_all();
+    CHECK(!auth_session_check(t2, now, false));
+
+    /* a 5th login replaces the least recently used session */
+    char tk[AUTH_MAX_SESSIONS + 1][AUTH_TOKEN_LEN + 1];
+    for (int i = 0; i < AUTH_MAX_SESSIONS; i++) {
+        auth_session_new(tk[i], now + (uint32_t)i);
+    }
+    auth_session_check(tk[0], now + 10, true); /* 0 used recently, 1 is the oldest */
+    auth_session_new(tk[AUTH_MAX_SESSIONS], now + 11);
+    CHECK(auth_session_check(tk[0], now + 12, false));
+    CHECK(!auth_session_check(tk[1], now + 12, false));
+    CHECK(auth_session_check(tk[2], now + 12, false));
+    CHECK(auth_session_check(tk[AUTH_MAX_SESSIONS], now + 12, false));
+    /* expired slots are reused first */
+    auth_session_new(t1, now + 12 + AUTH_IDLE_S);
+    CHECK(auth_session_check(t1, now + 12 + AUTH_IDLE_S, false));
+
+    /* lockout: 4 free failures, then 30 s doubling up to 900 s */
+    auth_init();
+    now = 5000;
+    for (int i = 0; i < AUTH_FREE_FAILS - 1; i++) {
+        auth_login_result(false, now);
+        CHECK_EQ_INT(auth_login_wait(now), 0);
+    }
+    auth_login_result(false, now);
+    CHECK_EQ_INT(auth_login_failures(), 5);
+    CHECK_EQ_INT(auth_login_wait(now), 30);
+    CHECK_EQ_INT(auth_login_wait(now + 10), 20);
+    CHECK_EQ_INT(auth_login_wait(now + 30), 0);
+    auth_login_result(false, now + 30);
+    CHECK_EQ_INT(auth_login_wait(now + 30), 60);
+    static const uint32_t expect[] = {120, 240, 480, 900, 900, 900};
+    for (int i = 0; i < 6; i++) {
+        auth_login_result(false, now);
+        CHECK_EQ_INT(auth_login_wait(now), expect[i]);
+    }
+    auth_login_result(true, now);
+    CHECK_EQ_INT(auth_login_wait(now), 0);
+    CHECK_EQ_INT(auth_login_failures(), 0);
+    /* uptime wrap does not lock forever */
+    auth_init();
+    for (int i = 0; i < AUTH_FREE_FAILS; i++) {
+        auth_login_result(false, 0xFFFFFFF0u);
+    }
+    CHECK_EQ_INT(auth_login_wait(0xFFFFFFF0u), 30);
+    CHECK_EQ_INT(auth_login_wait(0x0000000Eu), 0);
+}
+
+/* ---- updater policy -------------------------------------------------------- */
+
+static void t_upd(void)
+{
+    char err[160];
+    list_stats_t ls = {.lines = 100, .valid = 90, .invalid = 2};
+    CHECK(upd_check_list(&ls, 5000, 0, false, err, sizeof(err)));
+    CHECK(!upd_check_list(&ls, 0, 0, false, err, sizeof(err)));
+    CHECK(strstr(err, "no valid domains") != NULL);
+    CHECK(!upd_check_list(&ls, UPD_MAX_LIST_BYTES + 1, 0, false, err, sizeof(err)));
+    CHECK(strstr(err, "too large") != NULL);
+    list_stats_t html = {.lines = 300, .valid = 0, .invalid = 50};
+    CHECK(!upd_check_list(&html, 9000, 0, false, err, sizeof(err)));
+    list_stats_t junk = {.lines = 300, .valid = 10, .invalid = 11};
+    CHECK(!upd_check_list(&junk, 9000, 0, false, err, sizeof(err)));
+    CHECK(strstr(err, "too many invalid") != NULL);
+    list_stats_t eq = {.lines = 300, .valid = 10, .invalid = 10};
+    CHECK(upd_check_list(&eq, 9000, 0, false, err, sizeof(err)));
+    /* shrink protection: only for the same URL and a real previous list */
+    list_stats_t small = {.lines = 300, .valid = 249, .invalid = 0};
+    CHECK(!upd_check_list(&small, 9000, 1000 * 4 + 4, true, err, sizeof(err)));
+    CHECK(strstr(err, "shrank") != NULL);
+    CHECK(upd_check_list(&small, 9000, 996, true, err, sizeof(err)));
+    CHECK(upd_check_list(&small, 9000, 100000, false, err, sizeof(err)));
+    list_stats_t quarter = {.lines = 300, .valid = 2500, .invalid = 0};
+    CHECK(upd_check_list(&quarter, 9000, 10000, true, err, sizeof(err)));
+    quarter.valid = 2499;
+    CHECK(!upd_check_list(&quarter, 9000, 10000, true, err, sizeof(err)));
+
+    CHECK(upd_url_ok("https://a.example/x"));
+    CHECK(!upd_url_ok("http://a.example/x"));
+    CHECK(!upd_url_ok("HTTPS://a.example/x"));
+    CHECK(!upd_url_ok("https://"));
+    CHECK(!upd_url_ok("ftp://x"));
+    CHECK(!upd_url_ok(NULL));
+    CHECK(upd_is_redirect(301) && upd_is_redirect(302) && upd_is_redirect(303) && upd_is_redirect(307) &&
+          upd_is_redirect(308));
+    CHECK(!upd_is_redirect(200) && !upd_is_redirect(304) && !upd_is_redirect(300));
+    CHECK(upd_url_hash("https://a") != 0);
+    CHECK(upd_url_hash("https://a") != upd_url_hash("https://b"));
+    CHECK(upd_url_hash("") & 1);
+
+    cfg_srcmeta_t m = {0};
+    strcpy(m.etag, "\"abc\"");
+    strcpy(m.last_modified, "Mon, 01 Jan 2024 00:00:00 GMT");
+    CHECK_EQ_INT(upd_changed(304, "", "", &m), 0);
+    CHECK_EQ_INT(upd_changed(200, "\"abc\"", "", &m), 0);
+    CHECK_EQ_INT(upd_changed(200, "\"new\"", "", &m), 1);
+    CHECK_EQ_INT(upd_changed(200, "", "Mon, 01 Jan 2024 00:00:00 GMT", &m), 0);
+    CHECK_EQ_INT(upd_changed(200, "", "Tue, 02 Jan 2024 00:00:00 GMT", &m), 1);
+    CHECK_EQ_INT(upd_changed(200, "", "", &m), 1); /* no validators: download */
+    CHECK_EQ_INT(upd_changed(404, "", "", &m), -1);
+    CHECK_EQ_INT(upd_changed(500, "\"abc\"", "", &m), -1);
+
+    CHECK_EQ_INT(upd_backoff_s(0), 0);
+    CHECK_EQ_INT(upd_backoff_s(1), 15 * 60);
+    CHECK_EQ_INT(upd_backoff_s(2), 30 * 60);
+    CHECK_EQ_INT(upd_backoff_s(5), 4 * 3600);
+    CHECK_EQ_INT(upd_backoff_s(50), 4 * 3600);
+
+    /* arena is picked after the TLS handshake: keep UPD_STREAM_RESERVE free */
+    const size_t K = 1024;
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, 300 * K), 48 * K);
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, UPD_STREAM_RESERVE + 28 * K), 28 * K);
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, UPD_STREAM_RESERVE), 0);
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, 1 * K), 0);
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 30 * K, 300 * K), 26 * K); /* fragmented */
+    CHECK_EQ_INT(upd_pick_arena(48 * K, 2 * K, 300 * K), 0);
+    /* measured on the C3 (57376 free after the handshake, record set aside):
+     * refused with the DNS cache in RAM, enough once the cache is suspended */
+    CHECK(upd_pick_arena(64 * K, 43008, 57376 - UPD_TLS_RECORD) < UPD_MIN_ARENA);
+    CHECK(upd_pick_arena(64 * K, 43008, 57376 - UPD_TLS_RECORD + 37 * K) >= UPD_MIN_ARENA);
+    CHECK(upd_lend_cache(64 * K, 89116)); /* C3 */
+    CHECK(!upd_lend_cache(72 * K, 2048 * K)); /* S3 with PSRAM */
+    CHECK(!upd_lend_cache(64 * K, 64 * K + UPD_TLS_HELD + UPD_TLS_RECORD + UPD_STREAM_RESERVE));
+    CHECK(upd_lend_cache(64 * K, 64 * K + UPD_TLS_HELD + UPD_TLS_RECORD + UPD_STREAM_RESERVE - 1));
+    /* enough heap to start a TLS handshake next to DNS/web? */
+    CHECK(upd_heap_ok(87896, 77824)); /* measured on the C3: used to be refused */
+    CHECK(upd_heap_ok(84492, 73728));
+    CHECK(upd_heap_ok(UPD_TLS_MIN_FREE, UPD_TLS_MIN_BLOCK));
+    CHECK(!upd_heap_ok(UPD_TLS_MIN_FREE - 1, UPD_TLS_MIN_BLOCK));
+    CHECK(!upd_heap_ok(UPD_TLS_MIN_FREE, UPD_TLS_MIN_BLOCK - 1));
+
+    /* database vs. configured sources */
+    eh_settings_t s;
+    settings_defaults(&s, 34);
+    cfg_srcmeta_t meta[EH_MAX_SOURCES];
+    memset(meta, 0, sizeof(meta));
+    CHECK(!upd_db_matches(&s, meta, true)); /* never downloaded */
+    meta[0].url_hash = upd_url_hash(s.sources[0].url);
+    meta[0].updated_at = 1700000000;
+    CHECK(upd_db_matches(&s, meta, true));
+    CHECK(!upd_db_matches(&s, meta, false));
+    strcpy(s.sources[0].url, "https://other.example/list");
+    CHECK(!upd_db_matches(&s, meta, true)); /* URL changed */
+    settings_defaults(&s, 34);
+    s.sources[0].enabled = 0;
+    CHECK(!upd_db_matches(&s, meta, true)); /* disabled but still in the DB */
+    meta[0].url_hash = 0;
+    CHECK(upd_db_matches(&s, meta, true));
+
+    memset(meta, 0, sizeof(meta));
+    CHECK_EQ_INT(upd_last_good(100, meta, 50), 100);
+    CHECK_EQ_INT(upd_last_good(100, meta, 150), 150);
+    meta[1].url_hash = 7;
+    meta[1].checked_at = 300;
+    CHECK_EQ_INT(upd_last_good(100, meta, 150), 300);
+    strcpy(meta[1].error, "HTTP 500"); /* failed checks do not count */
+    CHECK_EQ_INT(upd_last_good(100, meta, 150), 150);
+    meta[1].error[0] = 0;
+    meta[1].url_hash = 0; /* unused slot */
+    CHECK_EQ_INT(upd_last_good(100, meta, 150), 150);
+
+    int64_t now = 1700000000;
+    CHECK_EQ_INT(upd_next_due(false, 0, 24, 0, now), now);
+    CHECK_EQ_INT(upd_next_due(true, now - 3600, 24, 0, now), now + 23 * 3600);
+    CHECK_EQ_INT(upd_next_due(true, now - 48 * 3600, 24, 0, now), now - 24 * 3600); /* overdue */
+    CHECK_EQ_INT(upd_next_due(false, 0, 24, now + 900, now), now + 900);             /* backoff wins */
+    CHECK_EQ_INT(upd_next_due(true, now, 1, now + 900, now), now + 3600);
+}
+
+/* ---- button / LED / watchdog -------------------------------------------- */
+
+static void t_ui(void)
+{
+    uint32_t held = 0;
+    int setup = 0, reset = 0;
+    /* short press: nothing */
+    for (int i = 0; i < 10; i++) {
+        CHECK_EQ_INT(ui_button_step(&held, true, 50), UI_BTN_NONE);
+    }
+    CHECK_EQ_INT(ui_button_step(&held, false, 50), UI_BTN_NONE);
+    CHECK_EQ_INT(held, 0);
+    /* 3 s hold then release: setup AP */
+    for (int i = 0; i < 60; i++) {
+        setup += ui_button_step(&held, true, 50) == UI_BTN_SETUP_AP;
+    }
+    CHECK_EQ_INT(ui_led_mode(held, false, true), UI_LED_HOLD);
+    CHECK_EQ_INT(ui_button_step(&held, false, 50), UI_BTN_SETUP_AP);
+    CHECK_EQ_INT(setup, 0);
+    /* 10 s hold: factory reset exactly once, no setup AP on release */
+    for (int i = 0; i < 260; i++) {
+        ui_btn_action_t a = ui_button_step(&held, true, 50);
+        reset += a == UI_BTN_FACTORY_RESET;
+        if (i == 170) {
+            CHECK_EQ_INT(ui_led_mode(held, false, true), UI_LED_RESET);
+        }
+    }
+    CHECK_EQ_INT(reset, 1);
+    CHECK_EQ_INT(ui_button_step(&held, false, 50), UI_BTN_NONE);
+
+    CHECK_EQ_INT(ui_led_mode(0, true, false), UI_LED_SETUP_AP);
+    CHECK_EQ_INT(ui_led_mode(0, true, true), UI_LED_RUNNING);
+    CHECK_EQ_INT(ui_led_mode(0, false, false), UI_LED_OFFLINE);
+    CHECK_EQ_INT(ui_led_mode(0, false, true), UI_LED_RUNNING);
+    int on[5] = {0};
+    for (uint32_t t = 0; t < 60; t++) {
+        for (int m = 0; m < 5; m++) {
+            on[m] += ui_led_on(t, (ui_led_mode_t)m);
+        }
+    }
+    CHECK_EQ_INT(on[UI_LED_SETUP_AP], 30);
+    CHECK_EQ_INT(on[UI_LED_OFFLINE], 2);
+    CHECK_EQ_INT(on[UI_LED_RUNNING], 1);
+    CHECK_EQ_INT(on[UI_LED_HOLD], 60);
+    CHECK_EQ_INT(on[UI_LED_RESET], 30);
+    CHECK(!ui_led_on(0, (ui_led_mode_t)9));
+
+    uint32_t last = 0, same = 0;
+    int stalled_at = -1;
+    for (int s = 0; s < 40; s++) {
+        uint32_t hb = s < 5 ? (uint32_t)s * 10 : 40; /* stops moving after 4 s */
+        if (ui_dns_stalled(hb, &last, &same) && stalled_at < 0) {
+            stalled_at = s;
+        }
+    }
+    CHECK_EQ_INT(stalled_at, 4 + UI_DNS_STALL_S);
+    CHECK(!ui_dns_stalled(41, &last, &same));
+    CHECK_EQ_INT(same, 0);
+}
+
+void test_app(void)
+{
+    t_jw();
+    t_settings_validate();
+    t_settings_json();
+    t_net();
+    t_auth();
+    t_upd();
+    t_ui();
+}

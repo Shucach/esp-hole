@@ -1,0 +1,9 @@
+# EspHole partition table for 8 MB flash (ESP32-S3 modules with >= 8 MB)
+# Name,    Type, SubType,  Offset,   Size
+nvs,       data, nvs,      0x9000,   0x6000
+phy_init,  data, phy,      0xf000,   0x1000
+factory,   app,  factory,  0x10000,  0x200000
+rules,     data, nvs,      0x210000, 0x10000
+coredump,  data, coredump, 0x220000, 0x10000
+bl_a,      data, 0x40,     0x230000, 0x2E8000
+bl_b,      data, 0x40,     0x518000, 0x2E8000

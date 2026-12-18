@@ -1,0 +1,47 @@
+{
+  "_comment": "Response members the web UI (app.js) relies on, per endpoint. 'a.b' = nested member, 'a[].b' = member of every array element. Checked against main/web.c + components/eh_app (tools/check_api_contract.py), against the mock device (web/test) and against a real device (tools/device_test.py). Update together with web.c and app.js.",
+  "GET /api/auth": ["setup", "auth", "wifi_configured", "connected", "ap", "version"],
+  "POST /api/login": ["ok", "token"],
+  "GET /api/setup/scan": ["networks[].ssid", "networks[].rssi", "networks[].channel", "networks[].auth"],
+  "GET /api/status": [
+    "version", "chip", "uptime", "time", "time_synced", "reset_reason", "boots",
+    "heap.free", "heap.min", "heap.largest",
+    "wifi.connected", "wifi.ssid", "wifi.ip", "wifi.rssi", "wifi.channel", "wifi.static", "wifi.static_conflict",
+    "wifi.ap", "wifi.ap_ssid", "wifi.mac",
+    "blocking.enabled", "blocking.pause_left",
+    "queries.total", "queries.blocked_all", "queries.forwarded", "queries.allowed", "queries.cached",
+    "queries.local", "queries.stale", "queries.servfail", "queries.refused", "queries.overload", "queries.tcp",
+    "cache.used", "cache.capacity", "cache.hits", "cache.misses",
+    "upstreams[].ip", "upstreams[].port", "upstreams[].sent", "upstreams[].answered", "upstreams[].timeouts",
+    "upstreams[].rtt", "upstreams[].down",
+    "db.valid", "db.domains",
+    "update.running", "update.state", "update.source", "update.bytes", "update.total", "update.keys",
+    "update.result", "update.next_run",
+    "rules.allow", "rules.deny"
+  ],
+  "GET /api/history": ["slot_s", "uptime", "total", "blocked"],
+  "GET /api/top": ["domains[].name", "domains[].count", "blocked[].name", "blocked[].count",
+                   "clients[].ip", "clients[].count", "clients[].blocked"],
+  "GET /api/log": ["enabled", "entries[].seq", "entries[].t", "entries[].client", "entries[].type",
+                   "entries[].status", "entries[].ms", "entries[].name", "entries[].trunc"],
+  "GET /api/lists": [
+    "max_sources", "update_enabled", "update_interval_h",
+    "sources[].name", "sources[].url", "sources[].enabled", "sources[].format", "sources[].wildcard",
+    "sources[].meta.valid", "sources[].meta.invalid", "sources[].meta.bytes", "sources[].meta.checked_at",
+    "sources[].meta.updated_at", "sources[].meta.error", "sources[].meta.sha256",
+    "db.valid", "db.kind", "db.domains", "db.wildcards", "db.bytes", "db.capacity", "db.built_at", "db.slot",
+    "db.generation", "db.fallback", "db.sources[].name", "db.sources[].valid", "db.sources[].invalid",
+    "update.running", "update.result", "update.next_run"
+  ],
+  "GET /api/rules": ["allow", "deny", "max"],
+  "GET /api/check": ["domain", "status", "blocked", "reason"],
+  "GET /api/settings": [
+    "hostname", "local_domain", "static_ip", "ip", "mask", "gw", "tx_power", "upstreams", "block_mode",
+    "block_ip4", "block_ip6", "block_ttl", "cache_enabled", "cache_max_ttl", "cache_neg_ttl", "serve_stale",
+    "block_canary", "bogus_priv", "local_only", "cname_inspect", "tcp_enabled", "rl_queries", "rl_window",
+    "upstream_timeout_ms", "qlog_enabled", "ntp1", "ntp2", "tz"
+  ],
+  "GET /api/diag": ["flash_size", "psram", "tx_power", "reset_reason", "heap.free", "heap.min", "heap.largest",
+                    "tasks[].name", "tasks[].prio", "tasks[].stack_free", "coredump.present"],
+  "GET /api/export": ["esphole_export", "settings.hostname", "sources", "rules.allow", "rules.deny"]
+}

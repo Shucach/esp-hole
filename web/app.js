@@ -330,6 +330,8 @@
     $('#t-src tbody').replaceChildren(...j.sources.map(srcRow));
     $('#s-upd-en').checked = j.update_enabled;
     $('#s-upd-int').value = j.update_interval_h;
+    $('#s-upd-hour').value = String(j.update_hour);
+    updHourState();
     const now = Date.now() / 1000;
     showDb(j.db, now); showUpdate(j.update, now);
     wasRunning = j.update.running;
@@ -341,6 +343,11 @@
     if (wasRunning && !s.update.running) loadLists();
     wasRunning = s.update.running;
   }
+  $('#s-upd-hour').append(el('option', { value: '-1', text: 'any time' }),
+    ...Array.from({ length: 24 }, (_, h) => el('option', { value: String(h), text: String(h).padStart(2, '0') + ':00' })));
+  /* the hour only applies to daily or rarer updates */
+  function updHourState() { $('#s-upd-hour').disabled = Number($('#s-upd-int').value) < 24; }
+  $('#s-upd-int').addEventListener('input', updHourState);
   $('#b-src-add').addEventListener('click', () => {
     const tb = $('#t-src tbody');
     if (tb.children.length >= maxSources) return toast('At most ' + maxSources + ' sources', true);
@@ -348,7 +355,7 @@
   });
   $('#b-src-save').addEventListener('click', async () => {
     const sources = $$('#t-src tbody tr').map(tr => tr.get()).filter(s => s.url);
-    const r = await act(() => api('/api/lists', { sources, update_enabled: $('#s-upd-en').checked, update_interval_h: Number($('#s-upd-int').value) }));
+    const r = await act(() => api('/api/lists', { sources, update_enabled: $('#s-upd-en').checked, update_interval_h: Number($('#s-upd-int').value), update_hour: Number($('#s-upd-hour').value) }));
     if (r) loadLists();
   });
   $('#b-update').addEventListener('click', async () => { await act(() => api('/api/update', { force: false })); wasRunning = true; pollUpdate(); });

@@ -1,0 +1,68 @@
+---
+name: esphole-device-debug
+description: Diagnose EspHole problems on a real ESP32-C3/S3 board - reading serial logs and console output, reset reasons, crash dumps, heap/stack headroom, Wi-Fi, TLS/list-update and DNS failures, LED patterns and recovery. Use when the device misbehaves, resets, cannot connect, fails to update lists, or when collecting on-device measurements.
+---
+
+# EspHole: on-device debugging
+
+Connection, flashing and how to read the serial port from a tool call: see esphole-build. Ask the user before flashing or erasing.
+
+## Where to look
+
+| Source | How | Shows |
+|---|---|---|
+| Boot log | serial, first ~3 s | banner: version, chip rev, flash, PSRAM, **reset reason**, boot #, heap |
+| Console | serial: `status`, `tasks`, `log 20`, `check <d>`, `upstream` | live state, stack headroom, recent queries |
+| Web | `/api/status`, `/api/diag` (needs token) | counters, heap min/largest, tasks, coredump summary, TX power |
+| Periodic log | every 10 min `monitor:` line | uptime, heap free/min/largest, DNS pending |
+| Updater log | `updater:` lines | arena size, per-source bytes/valid/invalid/time, result |
+| Automated check | `python3 tools/device_test.py $IP --password <pw> [--burst 100]` | DNS behaviour + every API endpoint vs `web/test/api_contract.json`; first thing to run after flashing or when something "seems broken" |
+
+Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `gravity`, `bldb`, `updater`, `web`, `monitor`, `console`.
+
+## Reset reasons → action
+
+- `brownout` — power: use a better 5 V supply/cable; lower TX power. Not a firmware bug.
+- `task watchdog` — a task did not yield for 15 s: check which task in the panic output; long loops must call `plat_wdt_feed()/plat_yield()`.
+- `panic` — crash; coredump is in the `coredump` partition. Decode: `idf.py -p PORT coredump-info` (or `coredump-debug`) with the same `build/esphole.elf`. Summary also in `/api/diag`; erase afterwards via Settings or `/api/coredump/erase`.
+- `software restart` — intentional (reboot, factory reset, DNS stall watchdog `DNS task stalled`, offline > 1 h restart in wifi_mgr). Find the log line before the reset.
+
+## Common problems
+
+- **Boot loop with `assert failed: tcpip_send_msg_wait_sem ... (Invalid mbox)`**: a socket was created before `esp_netif_init()` (start-up order, esphole-dev invariant 9). Decode the backtrace: `$(ls ~/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-addr2line) -pfiaC -e build/esphole.elf <addresses from "Stack memory">` — the `0x42xxxxxx`/`0x40xxxxxx` words are return addresses; the first project frame names the caller. Happened on the first flash (2026-12-18).
+
+- **Wi-Fi does not connect / drops (SuperMini)**: antenna mismatch is typical. Try TX power 8.5 → 7–11 dBm in Settings; check `last_reason` in `/api/status` (e.g. 201 no AP found, 15/204 wrong password/handshake). Keep the board away from metal/USB hubs.
+- **List update fails**:
+  - `clock not synchronised` → NTP not reachable; TLS needs time.
+  - `connect/TLS failed: ESP_ERR_...` → heap too low (check `heap.largest` > ~40 KB) or DNS resolution failing (the device resolves list hosts via its own upstreams).
+  - `not enough free RAM …` → look at the `updater: after TLS handshake` line (free, largest block, arena; needs ≥ 22 KB arena) and `lowest free heap during download`. `alloc(16749 bytes) failed` = no room for a TLS record.
+  - `too many runs` → list too large for the arena/slot; use S3.
+  - Opening the serial port resets the C3 (`rst:0x15 USB_UART_CHIP_RESET`): keep one connection open for a whole measurement.
+  - `database capacity exceeded` → lists too big for the slot (C3 ≈ 105k domains).
+  - `list shrank ...` / `too many invalid lines` → protection triggered; check the source URL.
+  The previous database always stays active on failure.
+- **DNS not answering**: `status` → is DNS running, `pending` count, upstream `DOWN`? `local_only` + client outside private ranges → REFUSED. Rate limit (default 1000/60 s per client) → REFUSED in log.
+- **Some ads not blocked**: client uses DoH/DoT/VPN or a secondary public DNS from DHCP; `check <domain>` shows the decision and reason; CNAME inspection may be disabled.
+- **Web UI unreachable**: only LAN/private clients are served (403 otherwise); after 5 wrong passwords login is locked for 30 s…15 min; forgotten password → console `passwd`.
+
+## Recovery
+
+- BOOT 3 s → setup AP `EspHole-XXXX` (password `esphole-setup`, or `CONFIG_EH_SETUP_AP_PASSWORD`), UI at 192.168.4.1.
+- BOOT 10 s / `factory_reset YES` → erase settings, Wi-Fi, password, rules, blocklists.
+- ROM download mode (hold BOOT, tap RESET) always allows reflashing over USB.
+
+## LED (C3, GPIO8 active low)
+
+1 short flash / 3 s = running; double flash = no Wi-Fi; fast blink = setup AP only; solid while BOOT held ≥ 3 s; flicker ≥ 8 s (factory reset at 10 s).
+
+## Turning a device bug into a test
+
+Once the cause is found, reproduce it on the host before fixing (esphole-testing §0): DNS/upstream behaviour → `host/test_engine.c` (fake-upstream prefix), flash/A-B → `test_gravity.c` with `slot_mem_faults`, settings/auth/updater/button decisions → `test_app.c`, API/UI → `web/test/`. Only ESP-glue bugs (Wi-Fi, NVS, TLS heap) stay device-only — add a check to `tools/device_test.py` if it can be observed over the network.
+
+## Recording measurements
+
+Put measured numbers (heap min during update, update/compaction durations, query latency, uptime without resets) into `.claude/skills/esphole-dev/STATUS.md`.
+
+## Maintaining this skill
+
+Add every newly diagnosed failure mode with its symptom and fix; update when log tags, console commands, diag fields or recovery steps change.

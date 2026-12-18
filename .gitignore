@@ -1,0 +1,40 @@
+# ESP-IDF build output
+/build/
+/build-*/
+
+# Generated from sdkconfig.defaults + sdkconfig.defaults.<target>
+/sdkconfig
+/sdkconfig.old
+
+# ESP-IDF component manager downloads
+/managed_components/
+
+# Host tests: binaries, coverage, logs
+/host/build/
+*.profraw
+*.profdata
+*.dSYM/
+
+# Web tests
+node_modules/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / tooling
+.cache/
+.vscode/
+.idea/
+*.swp
+.claude/settings.local.json
+
+# Local secrets
+.env
+.env.*
+
+# OS
+.DS_Store
+
+# Office lock files
+~$*

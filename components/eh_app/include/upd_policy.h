@@ -17,6 +17,8 @@ extern "C" {
 
 #define UPD_MAX_LIST_BYTES (16u * 1024 * 1024)
 #define UPD_RETRY_BASE_S (15 * 60)
+#define UPD_NIGHT_WINDOW_S (3 * 3600)
+#define UPD_MAX_OVERDUE_S (48 * 3600)
 #define UPD_RETRY_MAX_SHIFT 4 /* 15 min .. 4 h */
 /* Heap needed to start an update: TLS handshake peak + what DNS, Wi-Fi and the
  * web UI need meanwhile. */
@@ -70,8 +72,19 @@ bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOUR
 /* Last time the lists were known to be current. */
 int64_t upd_last_good(int64_t db_built_at, const cfg_srcmeta_t meta[EH_MAX_SOURCES], int64_t last_ok);
 
-/* Next scheduled run (epoch).  Stale/missing database: now. */
-int64_t upd_next_due(bool db_matches, int64_t last_good, uint16_t interval_h, int64_t retry_at, int64_t now);
+/* First local HH:00 (TZ environment) at or after t. */
+int64_t upd_next_hour(int64_t t, int hour);
+
+/*
+ * Next scheduled run (epoch).  Stale/missing database: now.
+ * hour -1, or an interval below 24 h: last_good + interval.  Otherwise the run
+ * is at local HH:00, the interval counted in whole days.  A run missed by more
+ * than UPD_NIGHT_WINDOW_S (device off, network down, retries failed) waits for
+ * the next HH:00 instead of running in the daytime - unless the lists are
+ * UPD_MAX_OVERDUE_S late (device never on at that hour).
+ */
+int64_t upd_next_due(bool db_matches, int64_t last_good, uint16_t interval_h, int hour, int64_t retry_at,
+                     int64_t now);
 
 #ifdef __cplusplus
 }

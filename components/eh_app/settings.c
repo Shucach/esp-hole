@@ -22,6 +22,19 @@ const char *settings_format_name(uint8_t fmt)
     return k_formats[fmt & 3];
 }
 
+int settings_update_hour(const eh_settings_t *s)
+{
+    if (s->update_hour_enc == 0) {
+        return SETTINGS_UPDATE_HOUR_DEFAULT;
+    }
+    return s->update_hour_enc <= 24 ? s->update_hour_enc - 1 : -1;
+}
+
+void settings_set_update_hour(eh_settings_t *s, int hour)
+{
+    s->update_hour_enc = hour >= 0 && hour <= 23 ? (uint8_t)(hour + 1) : 0xFF;
+}
+
 void settings_defaults(eh_settings_t *s, uint8_t tx_power_qdbm)
 {
     memset(s, 0, sizeof(*s));
@@ -33,6 +46,7 @@ void settings_defaults(eh_settings_t *s, uint8_t tx_power_qdbm)
     s->qlog_enabled = 1;
     s->update_enabled = 1;
     s->update_interval_h = 24;
+    settings_set_update_hour(s, SETTINGS_UPDATE_HOUR_DEFAULT);
     strcpy(s->ntp[0], "pool.ntp.org");
     strcpy(s->ntp[1], "time.google.com");
     strcpy(s->tz, "EET-2EEST,M3.5.0/3,M10.5.0/4"); /* Europe/Kyiv */
@@ -98,6 +112,9 @@ bool settings_validate(const eh_settings_t *s, uint32_t own_ip, uint32_t own_gw,
     }
     if (s->update_interval_h < 1 || s->update_interval_h > 168) {
         FAIL("update interval must be 1-168 hours");
+    }
+    if (s->update_hour_enc > 24 && s->update_hour_enc != 0xFF) {
+        FAIL("update hour must be 0-23 or -1");
     }
     if (!printable(s->tz, sizeof(s->tz), false) || !s->tz[0]) {
         FAIL("invalid time zone string");

@@ -1,6 +1,7 @@
 /* test_app.c - application logic of components/eh_app: JSON writer,
  * settings (defaults, validation, JSON round trip), address parsing, LAN
  * check, web sessions and login lockout, updater policy, button/LED logic. */
+#include <time.h>
 #include <arpa/inet.h>
 
 #include "auth.h"
@@ -167,6 +168,7 @@ static void t_settings_validate(void)
     CHECK_EQ_STR(S.hostname, "esphole");
     CHECK_EQ_INT(S.tx_power_qdbm, 34);
     CHECK_EQ_INT(S.update_interval_h, 24);
+    CHECK_EQ_INT(settings_update_hour(&S), 3);
     CHECK(S.sources[0].enabled);
     CHECK(upd_url_ok(S.sources[0].url));
     CHECK(settings_validate(&S, 0, 0, NULL, 0));
@@ -184,6 +186,7 @@ static void t_settings_validate(void)
     GOOD(S.tx_power_qdbm = 84);
     BAD(S.update_interval_h = 0, "interval");
     BAD(S.update_interval_h = 169, "interval");
+    BAD(S.update_hour_enc = 25, "update hour");
     BAD(S.tz[0] = 0, "time zone");
     BAD(strcpy(S.tz, "has space"), "time zone");
     BAD(memset(S.tz, 'A', sizeof(S.tz)), "time zone");
@@ -338,6 +341,7 @@ static void t_settings_json(void)
     a.qlog_enabled = 0;
     a.update_enabled = 0;
     a.update_interval_h = 6;
+    settings_set_update_hour(&a, 0);
     strcpy(a.ntp[0], "ntp.example");
     strcpy(a.ntp[1], "");
     strcpy(a.tz, "UTC0");
@@ -428,6 +432,9 @@ static void t_settings_json(void)
     CHECK(json_err("{\"cache_max_ttl\":1e12}", "cache_max_ttl out of range"));
     CHECK(json_err("{\"update_interval_h\":0}", "interval"));
     CHECK(json_err("{\"update_interval_h\":200}", "interval"));
+    CHECK(json_err("{\"update_hour\":24}", "update hour"));
+    CHECK(json_err("{\"update_hour\":-2}", "update hour"));
+    CHECK(json_err("{\"update_hour\":3.5}", "update hour"));
     CHECK(json_err("{\"sources\":{}}", "array"));
     CHECK(json_err("{\"sources\":[1]}", "object expected"));
     CHECK(json_err("{\"sources\":[{},{},{},{},{}]}", "at most"));
@@ -608,6 +615,83 @@ static void t_auth(void)
 
 /* ---- updater policy -------------------------------------------------------- */
 
+/* epoch of a local wall clock time */
+static int64_t lt(int y, int mo, int d, int h, int mi)
+{
+    struct tm tm = {.tm_year = y - 1900, .tm_mon = mo - 1, .tm_mday = d, .tm_hour = h, .tm_min = mi, .tm_isdst = -1};
+    return (int64_t)mktime(&tm);
+}
+
+static void test_update_hour(void)
+{
+    char *old = getenv("TZ") ? strdup(getenv("TZ")) : NULL;
+    setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1);
+    tzset();
+#define DUE(last, iv, now) upd_next_due(true, last, iv, 3, 0, now)
+    CHECK_EQ_INT(upd_next_hour(lt(2026, 12, 18, 23, 50), 3), lt(2026, 12, 19, 3, 0));
+    CHECK_EQ_INT(upd_next_hour(lt(2026, 12, 19, 3, 0), 3), lt(2026, 12, 19, 3, 0));
+    CHECK_EQ_INT(upd_next_hour(lt(2026, 12, 31, 12, 0), 0), lt(2027, 1, 1, 0, 0)); /* month/year wrap */
+    /* updated by hand at any time of day: next run is the coming night */
+    CHECK_EQ_INT(DUE(lt(2026, 12, 18, 23, 24), 24, lt(2026, 12, 18, 23, 50)), lt(2026, 12, 19, 3, 0));
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 14, 0), 24, lt(2026, 12, 19, 14, 5)), lt(2026, 12, 20, 3, 0));
+    /* last night's run finished after 03:00: today again, not tomorrow */
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 3, 2), 24, lt(2026, 12, 19, 12, 0)), lt(2026, 12, 20, 3, 0));
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 3, 2), 24, lt(2026, 12, 20, 3, 1)), lt(2026, 12, 20, 3, 0)); /* due now */
+    /* just updated: no second run in the same night */
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 3, 1), 24, lt(2026, 12, 19, 3, 2)), lt(2026, 12, 20, 3, 0));
+    /* every two days / week */
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 3, 2), 48, lt(2026, 12, 19, 12, 0)), lt(2026, 12, 21, 3, 0));
+    CHECK_EQ_INT(DUE(lt(2026, 12, 19, 3, 2), 168, lt(2026, 12, 19, 12, 0)), lt(2026, 12, 26, 3, 0));
+    /* night missed (power off): not at 10 in the morning but the next night */
+    CHECK_EQ_INT(DUE(lt(2026, 12, 18, 3, 2), 24, lt(2026, 12, 19, 10, 0)), lt(2026, 12, 20, 3, 0));
+    CHECK_EQ_INT(DUE(lt(2026, 12, 18, 3, 2), 24, lt(2026, 12, 19, 5, 30)), lt(2026, 12, 19, 3, 0)); /* still night */
+    /* never on at night: three days old lists are updated right away */
+    CHECK(DUE(lt(2026, 12, 16, 10, 0), 24, lt(2026, 12, 19, 11, 0)) <= lt(2026, 12, 19, 11, 0));
+    /* failed at 03:00: retried the same night, afterwards the next night */
+    int64_t n = lt(2026, 12, 19, 3, 1);
+    CHECK_EQ_INT(upd_next_due(true, lt(2026, 12, 18, 3, 2), 24, 3, n + 900, n), n + 900);
+    n = lt(2026, 12, 19, 6, 30);
+    CHECK_EQ_INT(upd_next_due(true, lt(2026, 12, 18, 3, 2), 24, 3, n - 60, n), lt(2026, 12, 20, 3, 0));
+    /* no database or other sources: do not wait for the night */
+    n = lt(2026, 12, 19, 12, 0);
+    CHECK_EQ_INT(upd_next_due(false, 0, 24, 3, 0, n), n);
+    /* shorter intervals and "any time" ignore the hour */
+    CHECK_EQ_INT(DUE(n - 3600, 6, n), n + 5 * 3600);
+    CHECK_EQ_INT(upd_next_due(true, n - 3600, 24, -1, 0, n), n + 23 * 3600);
+    /* DST: simulate a year of nightly runs; exactly one per day, 02:00-04:59 */
+    int64_t last = lt(2026, 12, 19, 3, 1);
+    for (int i = 0; i < 366; i++) {
+        int64_t due = DUE(last, 24, last + 60);
+        time_t tt = (time_t)due;
+        struct tm tm;
+        localtime_r(&tt, &tm);
+        CHECK(tm.tm_hour >= 2 && tm.tm_hour <= 4 && tm.tm_min == 0);
+        CHECK(due - last > 22 * 3600 && due - last < 26 * 3600);
+        last = due + 80;
+    }
+#undef DUE
+    if (old) {
+        setenv("TZ", old, 1);
+        free(old);
+    } else {
+        unsetenv("TZ");
+    }
+    tzset();
+
+    /* records written before the field existed hold 0 there: default hour */
+    eh_settings_t s;
+    settings_defaults(&s, 34);
+    s.update_hour_enc = 0;
+    char err[96];
+    CHECK(settings_validate(&s, 0, 0, err, sizeof(err)));
+    CHECK_EQ_INT(settings_update_hour(&s), SETTINGS_UPDATE_HOUR_DEFAULT);
+    for (int h = -1; h < 24; h++) {
+        settings_set_update_hour(&s, h);
+        CHECK_EQ_INT(settings_update_hour(&s), h);
+        CHECK(settings_validate(&s, 0, 0, err, sizeof(err)));
+    }
+}
+
 static void t_upd(void)
 {
     char err[160];
@@ -720,11 +804,12 @@ static void t_upd(void)
     CHECK_EQ_INT(upd_last_good(100, meta, 150), 150);
 
     int64_t now = 1700000000;
-    CHECK_EQ_INT(upd_next_due(false, 0, 24, 0, now), now);
-    CHECK_EQ_INT(upd_next_due(true, now - 3600, 24, 0, now), now + 23 * 3600);
-    CHECK_EQ_INT(upd_next_due(true, now - 48 * 3600, 24, 0, now), now - 24 * 3600); /* overdue */
-    CHECK_EQ_INT(upd_next_due(false, 0, 24, now + 900, now), now + 900);             /* backoff wins */
-    CHECK_EQ_INT(upd_next_due(true, now, 1, now + 900, now), now + 3600);
+    CHECK_EQ_INT(upd_next_due(false, 0, 24, -1, 0, now), now);
+    CHECK_EQ_INT(upd_next_due(true, now - 3600, 24, -1, 0, now), now + 23 * 3600);
+    CHECK_EQ_INT(upd_next_due(true, now - 48 * 3600, 24, -1, 0, now), now - 24 * 3600); /* overdue */
+    CHECK_EQ_INT(upd_next_due(false, 0, 24, -1, now + 900, now), now + 900);             /* backoff wins */
+    CHECK_EQ_INT(upd_next_due(true, now, 1, -1, now + 900, now), now + 3600);
+    test_update_hour();
 }
 
 /* ---- button / LED / watchdog -------------------------------------------- */

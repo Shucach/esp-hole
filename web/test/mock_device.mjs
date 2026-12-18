@@ -29,7 +29,7 @@ export function createMock(opts = {}) {
       bogus_priv: true, local_only: true, cname_inspect: true, tcp_enabled: true, rl_queries: 1000,
       rl_window: 60, upstream_timeout_ms: 1500, qlog_enabled: true, blocking_enabled: true,
       ntp1: 'pool.ntp.org', ntp2: 'time.google.com', tz: 'EET-2EEST,M3.5.0/3,M10.5.0/4',
-      update_enabled: true, update_interval_h: 24,
+      update_enabled: true, update_interval_h: 24, update_hour: 3,
     },
     sources: [{ name: 'StevenBlack', url: 'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts',
       enabled: true, format: 'auto', wildcard: false }],
@@ -181,7 +181,7 @@ export function createMock(opts = {}) {
         return { status: 200, body: {
           sources: st.sources.map((s, i) => ({ ...s, meta: { valid: i ? 0 : 91974, invalid: 0, bytes: i ? 0 : 2770000,
             http: 200, checked_at: t0 - 600, updated_at: i ? 0 : t0 - 3600, error: i ? 'HTTP 404' : '', sha256: 'ab'.repeat(32) } })),
-          max_sources: 4, update_enabled: st.settings.update_enabled, update_interval_h: st.settings.update_interval_h,
+          max_sources: 4, update_enabled: st.settings.update_enabled, update_interval_h: st.settings.update_interval_h, update_hour: st.settings.update_hour,
           db: dbBody(), update: updateBody() } };
       case 'POST /api/lists': {
         if (body.sources) {
@@ -191,6 +191,7 @@ export function createMock(opts = {}) {
         }
         if ('update_enabled' in body) st.settings.update_enabled = body.update_enabled;
         if ('update_interval_h' in body) st.settings.update_interval_h = body.update_interval_h;
+        if ('update_hour' in body) st.settings.update_hour = body.update_hour;
         return ok('saved');
       }
       case 'POST /api/update': st.updates++; return ok('update started');

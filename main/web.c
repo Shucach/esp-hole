@@ -807,6 +807,7 @@ static esp_err_t h_lists_get(httpd_req_t *req)
         jw_int(w, "max_sources", EH_MAX_SOURCES);
         jw_bool(w, "update_enabled", s->update_enabled);
         jw_int(w, "update_interval_h", s->update_interval_h);
+        jw_int(w, "update_hour", settings_update_hour(s));
         write_db(w);
         write_update(w);
     }
@@ -823,8 +824,8 @@ static esp_err_t h_lists_post(httpd_req_t *req)
     }
     /* only list related fields */
     cJSON *f = cJSON_CreateObject();
-    const char *keys[] = {"sources", "update_enabled", "update_interval_h"};
-    for (int i = 0; i < 3; i++) {
+    const char *keys[] = {"sources", "update_enabled", "update_interval_h", "update_hour"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         cJSON *it = cJSON_DetachItemFromObjectCaseSensitive(j, keys[i]);
         if (it) {
             cJSON_AddItemToObject(f, keys[i], it);

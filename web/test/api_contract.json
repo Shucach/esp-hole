@@ -25,7 +25,7 @@
   "GET /api/log": ["enabled", "entries[].seq", "entries[].t", "entries[].client", "entries[].type",
                    "entries[].status", "entries[].ms", "entries[].name", "entries[].trunc"],
   "GET /api/lists": [
-    "max_sources", "update_enabled", "update_interval_h",
+    "max_sources", "update_enabled", "update_interval_h", "update_hour",
     "sources[].name", "sources[].url", "sources[].enabled", "sources[].format", "sources[].wildcard",
     "sources[].meta.valid", "sources[].meta.invalid", "sources[].meta.bytes", "sources[].meta.checked_at",
     "sources[].meta.updated_at", "sources[].meta.error", "sources[].meta.sha256",

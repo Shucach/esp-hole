@@ -109,6 +109,7 @@ void settings_write_json(jw_t *w, const eh_settings_t *s)
     jw_str(w, "tz", s->tz);
     jw_bool(w, "update_enabled", s->update_enabled);
     jw_int(w, "update_interval_h", s->update_interval_h);
+    jw_int(w, "update_hour", settings_update_hour(s));
 }
 
 #define SET_ERR(...)                              \
@@ -288,6 +289,12 @@ bool settings_from_json(const cJSON *j, eh_settings_t *s, char *err, size_t errl
             SET_ERR("update interval must be 1-168 hours");
         }
         s->update_interval_h = (uint16_t)d;
+    }
+    if (json_num(j, "update_hour", &d)) {
+        if (d < -1 || d > 23 || d != (int)d) {
+            SET_ERR("update hour must be 0-23 or -1 (any time)");
+        }
+        settings_set_update_hour(s, (int)d);
     }
     return sources_from_json(cJSON_GetObjectItemCaseSensitive(j, "sources"), s, err, errlen);
 }

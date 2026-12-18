@@ -584,10 +584,11 @@ void updater_tick(void)
     config_get(s);
     bool enabled = s->update_enabled;
     uint16_t interval_h = s->update_interval_h;
+    int hour = settings_update_hour(s);
     bool match = db_matches_sources(s);
     free(s);
     int64_t now = plat_epoch();
-    int64_t due = upd_next_due(match, match ? last_good_check() : 0, interval_h, s_next_try, now);
+    int64_t due = upd_next_due(match, match ? last_good_check() : 0, interval_h, hour, s_next_try, now);
     st_lock();
     s_st.next_run = enabled ? due : 0;
     st_unlock();

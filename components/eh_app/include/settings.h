@@ -41,7 +41,7 @@ typedef struct eh_settings {
     uint8_t qlog_enabled;
     uint32_t ip, mask, gw; /* static IPv4, network byte order */
     uint8_t update_enabled;
-    uint8_t reserved8;
+    uint8_t update_hour_enc; /* use settings_update_hour(); 0 in records written before it existed */
     uint16_t update_interval_h;
     char ntp[2][48];
     char tz[64];
@@ -63,6 +63,12 @@ typedef struct {
     char sha256[65];
     uint32_t url_hash;   /* detects URL changes */
 } cfg_srcmeta_t;
+
+/* Local hour of the automatic update, -1 = any time.  Stored as hour + 1 so
+ * that 0 (older records, same layout) means the default hour. */
+#define SETTINGS_UPDATE_HOUR_DEFAULT 3
+int settings_update_hour(const eh_settings_t *s);
+void settings_set_update_hour(eh_settings_t *s, int hour);
 
 void settings_defaults(eh_settings_t *s, uint8_t tx_power_qdbm);
 

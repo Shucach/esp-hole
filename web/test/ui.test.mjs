@@ -291,13 +291,24 @@ test('lists page: sources, add/save, update now', async () => {
   inputs[1].value = 'Extra';
   inputs[2].value = 'https://lists.example/ads.txt';
   row.querySelector('select').value = 'adblock';
-  ui.$('#s-upd-int').value = '12';
+  /* nightly update hour: shown from the device, only for daily or rarer runs */
+  const hour = ui.$('#s-upd-hour');
+  assert.equal(hour.options.length, 25);
+  assert.equal(hour.value, '3');
+  assert.equal(hour.selectedOptions[0].textContent, '03:00');
+  assert.equal(hour.disabled, false);
+  hour.value = '4';
+  const int = ui.$('#s-upd-int');
+  int.value = '12';
+  int.dispatchEvent(new int.ownerDocument.defaultView.Event('input'));
+  assert.equal(hour.disabled, true);
   ui.$('#b-src-save').click();
   await until(() => lastReq(ui, 'POST', '/api/lists'), 'lists post');
   const b = lastReq(ui, 'POST', '/api/lists').body;
   assert.equal(b.sources.length, 2, 'empty row dropped');
   assert.deepEqual(b.sources[1], { enabled: true, name: 'Extra', url: 'https://lists.example/ads.txt', format: 'adblock', wildcard: false });
   assert.equal(b.update_interval_h, 12);
+  assert.equal(b.update_hour, 4);
   await until(() => ui.$$('#t-src tbody tr').length === 2, 'reloaded');
   await until(() => ui.$$('#t-src tbody tr')[1].textContent.includes('error: HTTP 404'), 'meta error shown');
   /* more than 4 sources is refused in the UI */

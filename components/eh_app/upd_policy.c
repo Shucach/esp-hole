@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "plat.h"
 
@@ -123,8 +124,41 @@ int64_t upd_last_good(int64_t db_built_at, const cfg_srcmeta_t meta[EH_MAX_SOURC
     return last_ok > t ? last_ok : t;
 }
 
-int64_t upd_next_due(bool db_matches, int64_t last_good, uint16_t interval_h, int64_t retry_at, int64_t now)
+int64_t upd_next_hour(int64_t t, int hour)
 {
-    int64_t due = db_matches ? last_good + (int64_t)interval_h * 3600 : now;
+    time_t tt = (time_t)t;
+    struct tm base;
+    localtime_r(&tt, &base);
+    for (int d = 0; d < 3; d++) {
+        struct tm c = base;
+        c.tm_mday += d;
+        c.tm_hour = hour;
+        c.tm_min = 0;
+        c.tm_sec = 0;
+        c.tm_isdst = -1;
+        int64_t r = (int64_t)mktime(&c);
+        if (r >= t) {
+            return r;
+        }
+    }
+    return t + 86400;
+}
+
+int64_t upd_next_due(bool db_matches, int64_t last_good, uint16_t interval_h, int hour, int64_t retry_at,
+                     int64_t now)
+{
+    int64_t due;
+    if (!db_matches) {
+        due = now;
+    } else if (hour < 0 || interval_h < 24) {
+        due = last_good + (int64_t)interval_h * 3600;
+    } else {
+        /* 23 h less: yesterday's run ended a bit after HH:00 and must not push
+         * today's to tomorrow (also covers the 23 h day of the DST change). */
+        due = upd_next_hour(last_good + ((int64_t)interval_h - 23) * 3600, hour);
+        if (now > due + UPD_NIGHT_WINDOW_S && now < last_good + (int64_t)interval_h * 3600 + UPD_MAX_OVERDUE_S) {
+            due = upd_next_hour(now, hour);
+        }
+    }
     return retry_at > due ? retry_at : due;
 }

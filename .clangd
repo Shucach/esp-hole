@@ -1,0 +1,18 @@
+# clangd: firmware files use the ESP-IDF compile database (build/), minus
+# GCC/RISC-V-only flags clang does not understand, plus the toolchain's C
+# library headers; host tests use plain flags.  The toolchain path is
+# machine specific (see .claude/skills/esphole-build).
+If:
+  PathExclude: host/.*
+CompileFlags:
+  CompilationDatabase: build
+  Add: [--target=riscv32-unknown-elf, -march=rv32imc, -Wno-unknown-warning-option,
+        "-isystem/Users/ivh/.espressif/tools/riscv32-esp-elf/esp-14.4.0_20261030/riscv32-esp-elf/riscv32-esp-elf/include"]
+  Remove: [-march=*, -mabi=*, -mlongcalls, -fstrict-volatile-bitfields, -fno-tree-switch-conversion, -fzero-init-padding-bits=*, -specs=*, -fno-shrink-wrap, -fno-malloc-dce]
+---
+If:
+  PathMatch: host/.*
+CompileFlags:
+  CompilationDatabase: None
+  Add: [-xc, -std=gnu11, -I../components/eh_core/include, -I../components/eh_app/include,
+        -I/Users/ivh/esp/esp-idf-v5.5.7/components/json/cJSON, -I.]

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "config.h"
 #include "dns_cache.h"
@@ -73,6 +74,16 @@ static int cmd_status(int argc, char **argv)
     updater_status_t us;
     updater_get_status(&us);
     printf("updater     %s; last: %s\n", us.running ? "running" : "idle", us.result[0] ? us.result : "-");
+    time_t tnow = time(NULL), tnext = (time_t)us.next_run;
+    struct tm tm;
+    char tb[2][24] = {"-", "-"};
+    if (plat_epoch()) {
+        strftime(tb[0], sizeof(tb[0]), "%Y-%m-%d %H:%M:%S", localtime_r(&tnow, &tm));
+    }
+    if (us.next_run) {
+        strftime(tb[1], sizeof(tb[1]), "%Y-%m-%d %H:%M:%S", localtime_r(&tnext, &tm));
+    }
+    printf("time        %s; next update %s\n", tb[0], tb[1]);
     printf("heap        free %u, min %u, largest %u\n", (unsigned)esp_get_free_heap_size(),
            (unsigned)esp_get_minimum_free_heap_size(),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

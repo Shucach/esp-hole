@@ -63,7 +63,7 @@
     if (!epoch) return 'never';
     if (epoch < 1600000000) return 'at uptime ' + dur(epoch);
     const d = new Date(epoch * 1000);
-    let s = d.toLocaleString();
+    let s = d.toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     if (nowEpoch > 1600000000) {
       const diff = nowEpoch - epoch;
       s += diff >= 0 ? ' (' + dur(diff) + ' ago)' : ' (in ' + dur(-diff) + ')';
@@ -74,7 +74,9 @@
   function kv(tbl, rows) {
     tbl.replaceChildren(...rows.filter(Boolean).map(([k, v]) => el('tr', null, el('td', { text: k }), el('td', { text: v }))));
   }
-  function stEl(s) { return el('span', { class: 'st ' + s, text: s.replace('_', ' ') }); }
+  function stEl(s, text) { return el('span', { class: 'st ' + s, text: text || s.replace('_', ' ') }); }
+  /* header row; labels starting with '>' belong to right-aligned number columns */
+  const thRow = (...h) => el('tr', null, ...h.map(x => x[0] === '>' ? el('th', { class: 'num', text: x.slice(1) }) : el('th', { text: x })));
 
   /* ---- routing ---- */
   async function route() {
@@ -92,6 +94,7 @@
 
   function show(p) {
     if (!$('#p-' + p)) p = 'dash';
+    if (page !== p) document.documentElement.scrollTop = 0; /* do not keep the scroll position of the previous page */
     page = p;
     $$('.page').forEach(s => s.classList.toggle('hidden', s.id !== 'p-' + p));
     $('#nav').classList.toggle('hidden', !authInfo.auth);
@@ -175,6 +178,8 @@
     const b = s.blocking;
     $('#d-blocking').textContent = b.enabled ? 'enabled' : (b.pause_left ? 'paused, ' + dur(b.pause_left) + ' left' : 'disabled');
     $('#d-blocking').className = b.enabled ? 'ok' : 'warn';
+    $('#b-block-on').classList.toggle('hidden', b.enabled);
+    $('[data-pause="0"]').classList.toggle('hidden', !b.enabled && !b.pause_left);
     const w = $('#d-dbwarn');
     if (!s.db.valid) {
       w.textContent = 'No blocklist database yet: ' + (s.update.running ? 'downloading...' : (s.update.result || 'waiting for network and time sync'));
@@ -182,25 +187,24 @@
     } else w.classList.add('hidden');
 
     /* chart */
-    const c = $('#chart'); c.replaceChildren();
+    const c = $('#chart'), n = h.total.length;
     const max = Math.max(1, ...h.total);
+    $('#chart-max').textContent = fmt(max) + ' per ' + Math.round(h.slot_s / 60) + ' min';
     const slotNow = Math.floor(h.uptime / h.slot_s);
+    /* bars are kept between refreshes so that hovering is not interrupted */
+    if (c.children.length !== n) c.replaceChildren(...h.total.map(() => el('div', { class: 'bar' }, el('i', { class: 'b' }), el('i'))));
     h.total.forEach((v, i) => {
-      const bl = h.blocked[i];
-      const bar = el('div', { class: 'bar' });
-      const ago = (h.total.length - 1 - i) * h.slot_s;
-      bar.title = (ago ? dur(ago) + ' ago' : 'now') + ': ' + v + ' queries, ' + bl + ' blocked';
-      const ib = el('i', { class: 'b' }); ib.style.height = (100 * bl / max) + '%';
-      const ia = el('i'); ia.style.height = (100 * (v - bl) / max) + '%';
-      bar.append(ib, ia);
-      if (h.total.length - 1 - i > slotNow) bar.style.opacity = '.25';
-      c.append(bar);
+      const bl = h.blocked[i], bar = c.children[i], ago = (n - 1 - i) * h.slot_s;
+      bar.dataset.info = (ago ? dur(ago) + ' ago' : 'now') + ': ' + fmt(v) + ' queries, ' + fmt(bl) + ' blocked';
+      bar.firstElementChild.style.height = (100 * bl / max) + '%';
+      bar.lastElementChild.style.height = (100 * (v - bl) / max) + '%';
+      bar.classList.toggle('off', n - 1 - i > slotNow); /* before the last boot */
     });
 
     const topRows = (tbl, arr, fn) => tbl.replaceChildren(...(arr.length ? arr.map(fn) : [el('tr', null, el('td', { class: 'muted', text: 'no data yet' }))]));
     topRows($('#t-top-dom'), t.domains, d => el('tr', null, el('td', { class: 'dom', text: d.name }), el('td', { class: 'num', text: fmt(d.count) })));
     topRows($('#t-top-blk'), t.blocked, d => el('tr', null, el('td', { class: 'dom', text: d.name }), el('td', { class: 'num', text: fmt(d.count) })));
-    topRows($('#t-top-cli'), t.clients, d => el('tr', null, el('td', { text: d.ip }), el('td', { class: 'num', text: fmt(d.count) }), el('td', { class: 'num muted', text: fmt(d.blocked) + ' blk' })));
+    topRows($('#t-top-cli'), t.clients, d => el('tr', null, el('td', { text: d.ip }), el('td', { class: 'num', text: fmt(d.count) }), el('td', { class: 'num muted', text: fmt(d.blocked) + ' blocked' })));
 
     const wi = s.wifi;
     kv($('#t-sys'), [
@@ -220,17 +224,23 @@
       ['Cache', ca.used + ' / ' + ca.capacity + ' entries'],
       ['Local answers', fmt(q.local)],
       ['Stale served', fmt(q.stale)],
-      ['Errors (servfail/refused)', fmt(q.servfail) + ' / ' + fmt(q.refused)],
+      ['Servfail / refused', fmt(q.servfail) + ' / ' + fmt(q.refused)],
       ['Overload drops', fmt(q.overload)],
       ['TCP queries', fmt(q.tcp)],
       ['Rules', 'allow ' + s.rules.allow + ', deny ' + s.rules.deny],
     ]);
-    $('#t-up').replaceChildren(el('tr', null, ...['Server', 'Sent', 'OK', 'Timeouts', 'RTT', ''].map(x => el('th', { text: x }))),
+    $('#t-up').replaceChildren(thRow('Server', '>Sent', '>OK', '>Timeouts', '>RTT', ''),
       ...s.upstreams.map(u => el('tr', null, el('td', { text: u.ip + (u.port !== 53 ? ':' + u.port : '') }),
         el('td', { class: 'num', text: fmt(u.sent) }), el('td', { class: 'num', text: fmt(u.answered) }),
         el('td', { class: 'num', text: fmt(u.timeouts) }), el('td', { class: 'num', text: u.rtt + ' ms' }),
-        el('td', null, u.down ? stEl('servfail') : null))));
+        el('td', { class: 'act' }, u.down ? stEl('servfail', 'down') : (u.answered ? stEl('up') : null)))));
   }
+
+  $('#chart').addEventListener('pointerover', e => {
+    const bar = e.target.closest('.bar');
+    if (bar) $('#chart-info').textContent = bar.dataset.info;
+  });
+  $('#chart').addEventListener('pointerleave', () => { $('#chart-info').textContent = ''; });
 
   $('#b-block-on').addEventListener('click', async () => { await act(() => api('/api/blocking', { enabled: true })); loadDash(); });
   $$('[data-pause]').forEach(b => b.addEventListener('click', async () => {
@@ -255,8 +265,8 @@
     });
     const t = e.t > 1600000000 ? new Date(e.t * 1000).toLocaleTimeString() : 'up ' + dur(e.t);
     return el('tr', null, el('td', { text: t }), el('td', { text: e.client }), el('td', { text: e.type }),
-      el('td', { class: 'dom', text: e.name + (e.trunc ? '…' : '') }), el('td', null, stEl(e.status)),
-      el('td', { class: 'num', text: e.ms }), el('td', null, e.trunc ? null : btn));
+      el('td', { class: 'dom', text: e.name + (e.trunc ? '…' : '') }), el('td', { class: 'l-st' }, stEl(e.status)),
+      el('td', { class: 'num', text: e.ms }), el('td', { class: 'act' }, e.trunc ? null : btn));
   }
   async function loadLog(more) {
     let j;
@@ -264,6 +274,7 @@
     const tb = $('#t-log tbody');
     if (!more) tb.replaceChildren();
     j.entries.forEach(e => tb.append(logRow(e)));
+    if (!tb.children.length) tb.append(el('tr', null, el('td', { class: 'muted none', colspan: 7, text: 'no matching queries' })));
     if (j.entries.length) logOlder = j.entries[j.entries.length - 1].seq;
     else if (!more) logOlder = 0;
     $('#l-more').classList.toggle('hidden', j.entries.length < 100);
@@ -278,20 +289,22 @@
   function srcRow(s) {
     const m = s.meta || {};
     const tr = el('tr');
-    const on = el('input', { type: 'checkbox' }); on.checked = !!s.enabled;
-    const name = el('input', { maxlength: 23 }); name.value = s.name || '';
-    const url = el('input', { maxlength: 199, placeholder: 'https://...' }); url.value = s.url || '';
-    const fm = el('select', null, ...['auto', 'hosts', 'domains', 'adblock'].map(v => el('option', { value: v, text: v })));
+    const on = el('input', { type: 'checkbox', 'aria-label': 'Enabled' }); on.checked = !!s.enabled;
+    const name = el('input', { maxlength: 23, placeholder: 'Name', 'aria-label': 'Name' }); name.value = s.name || '';
+    const url = el('input', { maxlength: 199, placeholder: 'https://...', 'aria-label': 'URL' }); url.value = s.url || '';
+    const fm = el('select', { 'aria-label': 'Format' }, ...['auto', 'hosts', 'domains', 'adblock'].map(v => el('option', { value: v, text: v })));
     fm.value = s.format || 'auto';
-    const wc = el('input', { type: 'checkbox' }); wc.checked = !!s.wildcard;
+    const wc = el('input', { type: 'checkbox', 'aria-label': 'Wildcard' }); wc.checked = !!s.wildcard;
     let st = '';
     if (m.error) st = 'error: ' + m.error;
     else if (m.updated_at) st = fmt(m.valid) + ' domains' + (m.invalid ? ', ' + fmt(m.invalid) + ' invalid' : '') + ', ' + kb(m.bytes);
     else st = 'not downloaded';
-    const stTd = el('td', { class: 'small' + (m.error ? ' warn' : ' muted'), text: st });
+    const stTd = el('td', { class: 's-st small' + (m.error ? ' warn' : ' muted'), text: st });
     if (m.checked_at) stTd.title = 'checked ' + when(m.checked_at) + (m.sha256 ? '\nsha256 ' + m.sha256 : '');
     const del = el('button', { class: 'mini secondary', text: 'Remove', onclick: () => tr.remove() });
-    tr.append(el('td', null, on), el('td', null, name), el('td', null, url), el('td', null, fm), el('td', null, wc), stTd, el('td', null, del));
+    url.title = url.value;
+    tr.append(el('td', null, on), el('td', { class: 's-name' }, name), el('td', { class: 's-url' }, url), el('td', { class: 's-fmt' }, fm),
+      el('td', { class: 's-wc' }, wc), stTd, el('td', { class: 'act' }, del));
     tr.get = () => ({ enabled: on.checked, name: name.value.trim(), url: url.value.trim(), format: fm.value, wildcard: wc.checked });
     return tr;
   }
@@ -367,7 +380,7 @@
     try { j = await api('/api/rules'); } catch (e) { return; }
     for (const l of ['allow', 'deny']) {
       const rows = j[l].map(d => el('tr', null, el('td', { class: 'dom', text: d }),
-        el('td', null, el('button', {
+        el('td', { class: 'act' }, el('button', {
           class: 'mini secondary', text: 'Remove',
           onclick: async () => { if (await act(() => api('/api/rules', { list: l, op: 'remove', domain: d }))) loadRules(); },
         }))));
@@ -382,7 +395,7 @@
     e.preventDefault();
     try {
       const j = await api('/api/check?domain=' + encodeURIComponent(e.target.domain.value.trim()));
-      $('#check-res').textContent = j.domain + ': ' + (j.blocked ? 'BLOCKED' : 'permitted') + ' - ' + j.reason;
+      $('#check-res').replaceChildren(stEl(j.blocked ? 'blocked' : 'up', j.blocked ? 'BLOCKED' : 'permitted'), ' ' + j.domain + ' - ' + j.reason);
     } catch (err) { toast(err.message, true); }
   });
   $('#b-bulk-load').addEventListener('click', async () => {
@@ -396,6 +409,13 @@
   });
 
   /* ---- settings ---- */
+  /* address fields are shown only when they are used; hidden ones are still posted */
+  function settingsState() {
+    $('#s-block-ip').classList.toggle('hidden', $('#s-block-mode').value !== 'ip');
+    $('#s-static-ip').classList.toggle('hidden', !$('#s-static').checked);
+  }
+  $('#s-block-mode').addEventListener('change', settingsState);
+  $('#s-static').addEventListener('change', settingsState);
   async function loadSettings() {
     let s, st;
     try { [s, st] = await Promise.all([api('/api/settings'), api('/api/status')]); } catch (e) { return; }
@@ -407,6 +427,7 @@
       else if (k === 'upstreams') i.value = s[k].join('\n');
       else i.value = s[k];
     }
+    settingsState();
     $('#wifi-cur').textContent = st.wifi.connected ? 'Connected to ' + st.wifi.ssid + ' (' + st.wifi.rssi + ' dBm), MAC ' + st.wifi.mac : 'Not connected';
     loadDiag();
   }
@@ -472,7 +493,7 @@
       ['Crash dump', d.coredump.present ? 'task ' + (d.coredump.task || '?') + ' at ' + (d.coredump.pc || '?') : 'none'],
     ]);
     $('#b-core-erase').classList.toggle('hidden', !d.coredump.present);
-    if (d.tasks) $('#t-tasks').replaceChildren(el('tr', null, ...['Task', 'Prio', 'Stack free (bytes)'].map(x => el('th', { text: x }))),
+    if (d.tasks) $('#t-tasks').replaceChildren(thRow('Task', '>Priority', '>Stack free (bytes)'),
       ...d.tasks.sort((a, b) => a.stack_free - b.stack_free).map(t => el('tr', null, el('td', { text: t.name }),
         el('td', { class: 'num', text: t.prio }), el('td', { class: 'num', text: t.stack_free }))));
   }

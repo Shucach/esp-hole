@@ -77,7 +77,7 @@ Tasks / stacks / priorities: `dns_udp` 6144 p6, `dns_tcp` 4096 p5, `httpd` 6144 
 
 **DNS behaviour change**: implement in `dns_engine.c`/`dns_msg.c`, add host tests (`test_engine.c` end-to-end through sockets — add a fake-upstream prefix if needed; `test_dns.c`/`test_edges.c` for wire format), add a check to `tools/device_test.py`, run `tools/run_tests.sh`, then on device.
 
-**Web UI change**: `web/index.html` + `app.js`; test in `web/test/ui.test.mjs` (DOM + request body); try it by hand with `node web/test/mock_device.mjs 8080`.
+**Web UI change**: `web/index.html` + `app.js`; test in `web/test/ui.test.mjs` (DOM + request body); try it by hand with `node web/test/mock_device.mjs 8080`. Look at it in dark and light and at 320-1000 px wide (same-origin iframes of different widths work well); jsdom does not see layout. Below 900 px the sources table and below 640 px the log table turn into grids: a new column needs a class and a grid position in `style.css`.
 
 **Blocklist format/parser change**: `domain.c` parser + `test_domain.c`; real-list test via `HOSTS=`; keep "no false positives" exact matching.
 

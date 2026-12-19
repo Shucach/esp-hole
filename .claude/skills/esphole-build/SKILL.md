@@ -36,7 +36,7 @@ After ANY firmware change build **both** profiles (C3 is the one that runs out o
 
 ## Budgets to check after every build
 
-- C3 app partition `factory` = 0x140000 (1.25 MB). Last known: 0x119880 used, **12 % free** (S3: 0x10B160 of 0x200000, 48 % free). Below ~5 % free: trim (cert bundle → common subset, disable WPA3/IPv6, drop features) or rebalance `partitions_4mb.csv` (blocklist slots bl_a/bl_b are 0x148000 each and need ≥ ~1.13 MB for StevenBlack's runs phase — do not shrink below that).
+- C3 app partition `factory` = 0x140000 (1.25 MB). Last known: 0x11B630 used, **11 % free** (S3: 0x10CD50 of 0x200000, 47 % free). Below ~5 % free: trim (cert bundle → common subset, disable WPA3/IPv6, drop features) or rebalance `partitions_4mb.csv` (blocklist slots bl_a/bl_b are 0x148000 each and need ≥ ~1.13 MB for StevenBlack's runs phase — do not shrink below that).
 - DRAM: `idf.py size` → DRAM used (last known ~125 KB of 321 KB on C3). The runtime needs ~60 KB for Wi-Fi/lwIP plus ~40–70 KB for TLS during list updates plus up to 64 KB sort arena.
 - `idf.py size-components` shows which archive grew.
 

@@ -162,11 +162,30 @@ test('dashboard: numbers, chart, tables; no HTML injection', async () => {
   assert.match(ui.$('#t-up').textContent, /9\.9\.9\.9:5353/);
   assert.equal(ui.$$('#t-up .st.servfail').length, 1);
   assert.match(ui.$('#t-dns').textContent, /30% hit rate/);
+  assert.equal(ui.$('#t-up .st.servfail').textContent, 'down');
+  assert.equal(ui.$$('#t-up .st.up').length, 1);
+  /* chart: scale label, slots before the last boot dimmed, value of the hovered bar */
+  assert.equal(ui.$('#chart-max').textContent, '49 per 10 min');
+  const bars = ui.$$('#chart .bar');
+  assert.equal(bars.filter(b => !b.classList.contains('off')).length, 7); /* uptime 3725 s = slots 0..6 */
+  assert.equal(bars[140].lastElementChild.style.height, (100 * 20 / 49) + '%');
+  bars[140].lastElementChild.dispatchEvent(new ui.w.Event('pointerover', { bubbles: true }));
+  assert.equal(ui.$('#chart-info').textContent, '30m 0s ago: 30 queries, 10 blocked');
+  ui.$('#chart').dispatchEvent(new ui.w.Event('pointerleave'));
+  assert.equal(ui.$('#chart-info').textContent, '');
+  /* only the useful blocking buttons are offered */
+  const shown = s => !ui.$(s).classList.contains('hidden');
+  assert.ok(!shown('#b-block-on') && shown('[data-pause="0"]'));
   /* pause blocking for 5 minutes */
   ui.$('[data-pause="300"]').click();
   await until(() => lastReq(ui, 'POST', '/api/blocking'), 'blocking request');
   assert.deepEqual(lastReq(ui, 'POST', '/api/blocking').body, { enabled: false, pause: 300 });
   await until(() => /paused/.test(ui.$('#d-blocking').textContent), 'paused state');
+  assert.ok(shown('#b-block-on') && shown('[data-pause="0"]'));
+  assert.equal(ui.$$('#chart .bar')[140], bars[140], 'bars survive a refresh');
+  ui.$('[data-pause="0"]').click();
+  await until(() => ui.$('#d-blocking').textContent === 'disabled', 'disabled');
+  assert.ok(shown('#b-block-on') && !shown('[data-pause="0"]'));
   ui.$('#b-block-on').click();
   await until(() => ui.$('#d-blocking').textContent === 'enabled', 'enabled again');
   close(ui);
@@ -201,6 +220,15 @@ test('query log: rows, hostile names as text, paging, filter, allow/block button
   ui.$('#l-q').value = 'host12';
   ui.$('#l-q').dispatchEvent(new ui.w.Event('input'));
   await until(() => new URLSearchParams(lastReq(ui, 'GET', '/api/log').query).get('q') === 'host12', 'search request', 3000);
+  /* no match: a message instead of an empty table; scroll position is reset on page change */
+  ui.$('#l-q').value = 'nothing-like-this';
+  ui.$('#l-q').dispatchEvent(new ui.w.Event('input'));
+  await until(() => /no matching queries/.test(tbody.textContent), 'empty state', 3000);
+  assert.ok(ui.$('#l-more').classList.contains('hidden'));
+  ui.d.documentElement.scrollTop = 500;
+  ui.w.location.hash = '#rules';
+  await until(() => visible(ui, 'p-rules'), 'rules page');
+  assert.equal(ui.d.documentElement.scrollTop, 0);
   close(ui);
 });
 
@@ -224,6 +252,7 @@ test('rules page: list, add, remove, check domain, bulk replace', async () => {
   chk.domain.value = 'ads.example.com';
   submit(ui, chk);
   await until(() => ui.$('#check-res').textContent.includes('BLOCKED'), 'check result');
+  assert.ok(ui.$('#check-res .st.blocked'));
   assert.equal(lastReq(ui, 'GET', '/api/check').query, '?domain=ads.example.com');
   /* bulk */
   ui.$('#bulk-list').value = 'deny';
@@ -246,6 +275,16 @@ test('settings page: fields loaded, typed JSON posted, errors shown', async () =
   assert.equal(f.block_mode.value, 'null');
   await until(() => ui.$('#t-diag').textContent.includes('4 MB'), 'diag');
   assert.match(ui.$('#wifi-cur').textContent, /HomeNet <5G>/);
+  /* address fields appear only when they are used */
+  const hidden = s => ui.$(s).classList.contains('hidden');
+  const change = i => i.dispatchEvent(new ui.w.Event('change'));
+  assert.ok(hidden('#s-block-ip') && hidden('#s-static-ip'));
+  f.block_mode.value = 'ip'; change(f.block_mode);
+  f.static_ip.checked = true; change(f.static_ip);
+  assert.ok(!hidden('#s-block-ip') && !hidden('#s-static-ip'));
+  f.block_mode.value = 'null'; change(f.block_mode);
+  f.static_ip.checked = false; change(f.static_ip);
+  assert.ok(hidden('#s-block-ip') && hidden('#s-static-ip'));
   f.hostname.value = ' dns-2 ';
   f.upstreams.value = '1.0.0.1, 8.8.8.8:5353\n\n';
   f.cache_enabled.checked = false;

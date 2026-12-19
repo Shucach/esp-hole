@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EspHole</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%232f6bdc' stroke-width='5'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -18,7 +19,7 @@
     <button id="logout" class="link">Log out</button>
   </nav>
 </header>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status"></div>
 <main>
 
 <!-- login -->
@@ -60,22 +61,27 @@
     <div class="tile green"><div class="t-label">Domains on blocklist</div><div class="t-val" id="d-domains">-</div></div>
   </div>
   <div class="card">
-    <div class="row between"><h3>Last 24 hours</h3>
-      <div class="legend"><span class="sw total"></span>allowed <span class="sw blocked"></span>blocked</div></div>
-    <div id="chart" class="chart"></div>
-  </div>
-  <div class="card">
     <div class="row between wrap">
       <h3>Blocking: <span id="d-blocking">-</span></h3>
       <div class="row wrap">
         <button id="b-block-on">Enable</button>
-        <button class="secondary" data-pause="30">Pause 30 s</button>
+        <span class="muted small">Pause for</span>
+        <button class="secondary" data-pause="30">30 s</button>
         <button class="secondary" data-pause="300">5 min</button>
         <button class="secondary" data-pause="3600">1 h</button>
         <button class="danger" data-pause="0">Disable</button>
       </div>
     </div>
     <p class="warn hidden" id="d-dbwarn"></p>
+  </div>
+  <div class="card">
+    <div class="row between wrap bar-top"><h3>Last 24 hours</h3>
+      <div class="legend"><span id="chart-info"></span><span><i></i>permitted</span><span><i class="b"></i>blocked</span></div></div>
+    <div class="plot">
+      <div class="ymax" id="chart-max"></div>
+      <div id="chart" class="chart"></div>
+    </div>
+    <div class="xaxis"><span>24 h ago</span><span>18 h</span><span>12 h</span><span>6 h</span><span>now</span></div>
   </div>
   <div class="grid3">
     <div class="card"><h3>Top permitted domains</h3><table class="tbl" id="t-top-dom"></table></div>
@@ -85,22 +91,22 @@
   <div class="grid2">
     <div class="card"><h3>System</h3><table class="kv" id="t-sys"></table></div>
     <div class="card"><h3>DNS</h3><table class="kv" id="t-dns"></table>
-      <h4>Upstream servers</h4><table class="tbl" id="t-up"></table></div>
+      <h4>Upstream servers</h4><div class="scrollx"><table class="tbl" id="t-up"></table></div></div>
   </div>
 </section>
 
 <!-- query log -->
 <section id="p-log" class="page hidden">
   <div class="card">
-    <div class="row wrap">
-      <input id="l-q" placeholder="Filter domain" maxlength="60">
-      <select id="l-filter"><option value="">All</option><option value="blocked">Blocked</option><option value="allowed">Permitted</option></select>
+    <div class="row wrap bar-top">
+      <input id="l-q" class="grow" placeholder="Filter domain" aria-label="Filter domain" maxlength="60">
+      <select id="l-filter" aria-label="Status"><option value="">All</option><option value="blocked">Blocked</option><option value="allowed">Permitted</option></select>
       <label class="inline"><input type="checkbox" id="l-auto" checked> Auto refresh</label>
       <button class="secondary" id="l-refresh">Refresh</button>
       <span class="muted small" id="l-state"></span>
     </div>
     <div class="scrollx"><table class="tbl log" id="t-log">
-      <thead><tr><th>Time</th><th>Client</th><th>Type</th><th>Domain</th><th>Status</th><th>ms</th><th></th></tr></thead>
+      <thead><tr><th>Time</th><th>Client</th><th>Type</th><th>Domain</th><th>Status</th><th class="num">ms</th><th></th></tr></thead>
       <tbody></tbody></table></div>
     <button class="secondary" id="l-more">Older entries</button>
   </div>
@@ -111,25 +117,27 @@
   <div class="card">
     <h3>Database</h3>
     <table class="kv" id="t-db"></table>
-    <div class="row wrap">
+    <div class="row wrap bar-end">
       <button id="b-update">Update now</button>
       <button class="secondary" id="b-update-force">Force rebuild</button>
-      <span id="u-state" class="muted"></span>
+      <span id="u-state" class="muted small"></span>
     </div>
     <div class="progress hidden" id="u-prog"><div></div></div>
   </div>
   <div class="card">
     <h3>Sources</h3>
     <p class="muted small">HTTPS only. Formats: hosts file, plain domain list or Adblock-style <code>||domain^</code>. With "wildcard" every entry also blocks its subdomains.</p>
-    <div class="scrollx"><table class="tbl" id="t-src">
+    <table class="tbl src" id="t-src">
       <thead><tr><th>On</th><th>Name</th><th>URL</th><th>Format</th><th>Wildcard</th><th>Status</th><th></th></tr></thead>
-      <tbody></tbody></table></div>
-    <div class="row wrap">
+      <tbody></tbody></table>
+    <div class="row wrap bar-end">
       <button class="secondary" id="b-src-add">Add source</button>
+    </div>
+    <div class="row wrap bar-end sep">
       <label class="inline"><input type="checkbox" id="s-upd-en"> Automatic updates every</label>
-      <input type="number" id="s-upd-int" min="1" max="168" class="w5"> hours
+      <input type="number" id="s-upd-int" min="1" max="168" class="w5" aria-label="Update interval in hours"><span>hours</span>
       <label class="inline">at <select id="s-upd-hour"></select></label>
-      <button id="b-src-save">Save</button>
+      <button id="b-src-save" class="push">Save sources and schedule</button>
     </div>
   </div>
 </section>
@@ -138,28 +146,29 @@
 <section id="p-rules" class="page hidden">
   <div class="card">
     <h3>Check a domain</h3>
-    <form id="f-check" class="row wrap"><input name="domain" placeholder="example.com" maxlength="253" required><button type="submit">Check</button></form>
-    <p id="check-res" class="mono"></p>
+    <p class="muted small">Rules accept <code>example.com</code> or <code>*.example.com</code> (the domain and all its subdomains). When an allow and a deny rule both match, the more specific one wins.</p>
+    <form id="f-check" class="row wrap"><input name="domain" class="grow" aria-label="Domain" placeholder="example.com" maxlength="253" required><button type="submit">Check</button></form>
+    <p id="check-res"></p>
   </div>
   <div class="grid2">
     <div class="card">
-      <h3>Allow list (whitelist)</h3>
-      <p class="muted small">Always permitted, overrides blocklists. <code>*.example.com</code> covers example.com and all subdomains.</p>
+      <h3>Allow list</h3>
+      <p class="muted small">Always permitted, even when on a blocklist.</p>
       <form class="row add-rule" data-list="allow"><input name="domain" placeholder="domain or *.domain" maxlength="255" required><button type="submit">Add</button></form>
       <table class="tbl" id="t-allow"></table>
     </div>
     <div class="card">
-      <h3>Deny list (blacklist)</h3>
-      <p class="muted small">Always blocked. The more specific rule wins between allow and deny lists.</p>
+      <h3>Deny list</h3>
+      <p class="muted small">Always blocked, in addition to the blocklists.</p>
       <form class="row add-rule" data-list="deny"><input name="domain" placeholder="domain or *.domain" maxlength="255" required><button type="submit">Add</button></form>
       <table class="tbl" id="t-deny"></table>
     </div>
   </div>
   <div class="card">
     <h3>Bulk edit</h3>
-    <div class="row wrap"><select id="bulk-list"><option value="allow">Allow list</option><option value="deny">Deny list</option></select>
+    <div class="row wrap"><select id="bulk-list" aria-label="List to edit"><option value="allow">Allow list</option><option value="deny">Deny list</option></select>
       <button class="secondary" id="b-bulk-load">Load</button><button id="b-bulk-save">Replace list</button></div>
-    <textarea id="bulk-text" rows="8" placeholder="one rule per line"></textarea>
+    <textarea id="bulk-text" aria-label="Rules, one per line" rows="8" placeholder="one rule per line"></textarea>
   </div>
 </section>
 
@@ -167,78 +176,101 @@
 <section id="p-settings" class="page hidden">
   <form id="f-settings">
   <div class="grid2">
-    <div class="card">
-      <h3>DNS</h3>
-      <label>Upstream DNS servers (IPv4[:port], one per line, max 3)<textarea name="upstreams" rows="3"></textarea></label>
-      <label>Block response
-        <select name="block_mode">
-          <option value="null">Null IP (0.0.0.0 / ::) - recommended</option>
-          <option value="nxdomain">NXDOMAIN</option>
-          <option value="nodata">NODATA (empty answer)</option>
-          <option value="ip">Custom IP</option>
-        </select></label>
-      <div class="row"><label>Custom IPv4<input name="block_ip4"></label><label>Custom IPv6<input name="block_ip6"></label></div>
-      <div class="row"><label>Blocked TTL (s)<input type="number" name="block_ttl" min="0" max="86400"></label>
-        <label>Upstream timeout (ms)<input type="number" name="upstream_timeout_ms" min="200" max="5000"></label></div>
-      <div class="row"><label>Rate limit (queries)<input type="number" name="rl_queries" min="0" max="100000"></label>
-        <label>per seconds<input type="number" name="rl_window" min="1" max="3600"></label></div>
-      <label class="inline"><input type="checkbox" name="cache_enabled"> Cache answers</label>
-      <div class="row"><label>Max cache TTL (s)<input type="number" name="cache_max_ttl" min="0" max="604800"></label>
-        <label>Negative cache TTL (s)<input type="number" name="cache_neg_ttl" min="0" max="86400"></label></div>
-      <label class="inline"><input type="checkbox" name="serve_stale"> Serve expired answers when upstream fails</label>
+    <div class="col">
+      <div class="card">
+        <h3>DNS</h3>
+        <label>Upstream DNS servers (IPv4[:port], one per line, max 3)<textarea name="upstreams" rows="3"></textarea></label>
+        <label>Block response
+          <select name="block_mode" id="s-block-mode">
+            <option value="null">Null IP (0.0.0.0 / ::) - recommended</option>
+            <option value="nxdomain">NXDOMAIN</option>
+            <option value="nodata">NODATA (empty answer)</option>
+            <option value="ip">Custom IP</option>
+          </select></label>
+        <div class="row" id="s-block-ip"><label>Custom IPv4<input name="block_ip4"></label><label>Custom IPv6<input name="block_ip6"></label></div>
+        <div class="row"><label>Blocked TTL (s)<input type="number" name="block_ttl" min="0" max="86400"></label>
+          <label>Upstream timeout (ms)<input type="number" name="upstream_timeout_ms" min="200" max="5000"></label></div>
+        <div class="row"><label>Rate limit (queries per client)<input type="number" name="rl_queries" min="0" max="100000"></label>
+          <label>per period (s)<input type="number" name="rl_window" min="1" max="3600"></label></div>
+      </div>
+      <div class="card">
+        <h3>Cache</h3>
+        <div class="row"><label>Max cache TTL (s)<input type="number" name="cache_max_ttl" min="0" max="604800"></label>
+          <label>Negative cache TTL (s)<input type="number" name="cache_neg_ttl" min="0" max="86400"></label></div>
+        <label class="inline"><input type="checkbox" name="cache_enabled"> Cache answers</label>
+        <label class="inline"><input type="checkbox" name="serve_stale"> Serve expired answers when upstream fails</label>
+      </div>
+    </div>
+    <div class="col">
+      <div class="card">
+        <h3>Network</h3>
+        <div class="row"><label>Hostname<input name="hostname" maxlength="31"></label><label>Local domain<input name="local_domain" maxlength="23"></label></div>
+        <label>Wi-Fi TX power (dBm, 2-21; SuperMini boards often work best at 8.5)<input type="number" name="tx_power" step="0.25" min="2" max="21"></label>
+        <label class="inline"><input type="checkbox" name="static_ip" id="s-static"> Static IPv4 address</label>
+        <div class="row" id="s-static-ip"><label>IP<input name="ip"></label><label>Netmask<input name="mask"></label><label>Gateway<input name="gw"></label></div>
+        <p class="muted small">A DHCP reservation in the router is usually the better choice. Static addresses are checked for conflicts (ARP) before use.</p>
+      </div>
+      <div class="card">
+        <h3>Time</h3>
+        <div class="row"><label>NTP server 1<input name="ntp1" maxlength="47"></label><label>NTP server 2<input name="ntp2" maxlength="47"></label></div>
+        <label>Time zone (POSIX TZ)<input name="tz" maxlength="63"></label>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Filtering and privacy</h3>
+    <div class="checks">
       <label class="inline"><input type="checkbox" name="cname_inspect"> Block when a CNAME points to a blocked domain</label>
-      <label class="inline"><input type="checkbox" name="block_canary"> Disable browser DoH / iCloud Private Relay (canary domains)</label>
+      <label class="inline"><input type="checkbox" name="block_canary"> Disable browser DoH / iCloud Private Relay</label>
       <label class="inline"><input type="checkbox" name="bogus_priv"> Never forward private reverse lookups</label>
       <label class="inline"><input type="checkbox" name="local_only"> Answer local network clients only</label>
       <label class="inline"><input type="checkbox" name="tcp_enabled"> DNS over TCP</label>
       <label class="inline"><input type="checkbox" name="qlog_enabled"> Query log</label>
     </div>
-    <div class="card">
-      <h3>Network</h3>
-      <div class="row"><label>Hostname<input name="hostname" maxlength="31"></label><label>Local domain<input name="local_domain" maxlength="23"></label></div>
-      <label class="inline"><input type="checkbox" name="static_ip"> Static IPv4 address</label>
-      <div class="row"><label>IP<input name="ip"></label><label>Netmask<input name="mask"></label><label>Gateway<input name="gw"></label></div>
-      <p class="muted small">A DHCP reservation in the router is usually the better choice. Static addresses are checked for conflicts (ARP) before use.</p>
-      <label>Wi-Fi TX power (dBm, 2-21; SuperMini boards often work best at 8.5)<input type="number" name="tx_power" step="0.25" min="2" max="21"></label>
-      <h3>Time</h3>
-      <div class="row"><label>NTP server 1<input name="ntp1" maxlength="47"></label><label>NTP server 2<input name="ntp2" maxlength="47"></label></div>
-      <label>Time zone (POSIX TZ)<input name="tz" maxlength="63"></label>
-      <button type="submit">Save settings</button>
-    </div>
   </div>
+  <div class="savebar"><button type="submit">Save settings</button><span class="muted small">Saves all the cards above.</span></div>
   </form>
   <div class="grid2">
-    <div class="card">
-      <h3>Wi-Fi</h3>
-      <p class="muted small" id="wifi-cur"></p>
-      <form id="f-wifi">
-        <label>Network<span class="row"><input name="ssid" list="ssids" maxlength="32"><button type="button" id="b-scan2" class="secondary">Scan</button></span></label>
-        <label>Password<input type="password" name="pass" maxlength="64" autocomplete="off"></label>
-        <button type="submit">Connect</button>
-      </form>
-      <h3>Admin password</h3>
-      <form id="f-pass">
-        <label>Current<input type="password" name="old" autocomplete="current-password" required></label>
-        <label>New (8-64)<input type="password" name="new" minlength="8" maxlength="64" autocomplete="new-password" required></label>
-        <button type="submit">Change password</button>
-      </form>
+    <div class="col">
+      <div class="card">
+        <h3>Wi-Fi</h3>
+        <p class="muted small" id="wifi-cur"></p>
+        <form id="f-wifi">
+          <label>Network<span class="row"><input name="ssid" list="ssids" maxlength="32"><button type="button" id="b-scan2" class="secondary">Scan</button></span></label>
+          <label>Password<input type="password" name="pass" maxlength="64" autocomplete="off"></label>
+          <button type="submit">Connect</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Admin password</h3>
+        <form id="f-pass">
+          <label>Current password<input type="password" name="old" autocomplete="current-password" required></label>
+          <label>New password (8-64 characters)<input type="password" name="new" minlength="8" maxlength="64" autocomplete="new-password" required></label>
+          <button type="submit">Change password</button>
+        </form>
+      </div>
     </div>
-    <div class="card">
-      <h3>Maintenance</h3>
-      <div class="row wrap">
-        <a class="button secondary" id="b-export" href="#">Export configuration</a>
-        <label class="button secondary file">Import configuration<input type="file" id="f-import" accept=".json,application/json"></label>
+    <div class="col">
+      <div class="card">
+        <h3>Maintenance</h3>
+        <div class="row wrap">
+          <a class="button secondary" id="b-export" href="#">Export configuration</a>
+          <label class="button secondary file">Import configuration<input type="file" id="f-import" accept=".json,application/json"></label>
+        </div>
+        <div class="row wrap">
+          <button class="secondary" id="b-flush">Flush DNS cache</button>
+          <button class="secondary" id="b-logclear">Clear query log</button>
+          <button class="secondary" id="b-reboot">Restart</button>
+          <button class="danger" id="b-factory">Factory reset</button>
+        </div>
       </div>
-      <div class="row wrap">
-        <button class="secondary" id="b-flush">Flush DNS cache</button>
-        <button class="secondary" id="b-logclear">Clear query log</button>
-        <button class="secondary" id="b-reboot">Restart</button>
-        <button class="danger" id="b-factory">Factory reset</button>
+      <div class="card">
+        <h3>Diagnostics</h3>
+        <table class="kv" id="t-diag"></table>
+        <h4>Tasks</h4>
+        <table class="tbl" id="t-tasks"></table>
+        <button class="secondary hidden" id="b-core-erase">Erase crash dump</button>
       </div>
-      <h3>Diagnostics</h3>
-      <table class="kv" id="t-diag"></table>
-      <table class="tbl" id="t-tasks"></table>
-      <button class="secondary hidden" id="b-core-erase">Erase crash dump</button>
     </div>
   </div>
 </section>

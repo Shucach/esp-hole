@@ -18,13 +18,14 @@ const contract = JSON.parse(readFileSync(path.join(here, 'api_contract.json'), '
 
 /* ---- helpers ---------------------------------------------------------------- */
 
-function boot(mockOpts = {}, hash = '') {
+function boot(mockOpts = {}, hash = '', stored = {}) {
   const mock = createMock(mockOpts);
   const dom = new JSDOM(html.replace(/<script[^>]*><\/script>/g, ''), {
     url: 'http://esphole.lan/' + hash, runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window;
   w.fetch = mockFetch(mock);
+  for (const k in stored) w.localStorage.setItem(k, stored[k]);
   w.confirm = () => true;
   w.prompt = () => 'RESET';
   w.URL.createObjectURL = () => 'blob:mock';
@@ -134,14 +135,37 @@ test('login: wrong password, lockout after 5 failures, then success', async () =
     await until(() => ui.mock.state.fails === i + 1, 'failure ' + (i + 1));
   }
   await login(ui, 'adminpass');
-  await until(() => /too many attempts/.test(ui.$('#toast').textContent), 'lockout message');
+  await until(() => /too many attempts/.test(ui.$('#login-err').textContent), 'lockout message');
+  assert.equal(ui.$('#f-login button').disabled, false, 'button usable again after an error');
   assert.ok(visible(ui, 'p-login'));
   ui.mock.state.lockUntil = 0;
   await login(ui, 'adminpass');
   await until(() => visible(ui, 'p-dash'), 'dashboard');
   assert.ok(!ui.$('#nav').classList.contains('hidden'));
+  assert.ok(visible(ui, 'logout'));
+  assert.equal(ui.$('#login-err').textContent, '', 'error cleared');
   assert.equal(ui.$('#f-login').password.value, '', 'password field cleared');
   close(ui);
+});
+
+test('theme: dark by default, switch is remembered, works before login', async () => {
+  const ui = boot();
+  await until(() => visible(ui, 'p-login'), 'login page');
+  assert.ok(!visible(ui, 'logout'), 'no log out button before login');
+  assert.match(ui.$('#foot').textContent, /EspHole/);
+  const root = ui.d.documentElement, btn = ui.$('#theme');
+  assert.equal(root.dataset.theme, 'dark');
+  assert.equal(btn.getAttribute('aria-label'), 'Switch to light theme');
+  btn.click();
+  assert.equal(root.dataset.theme, 'light');
+  assert.equal(btn.getAttribute('aria-label'), 'Switch to dark theme');
+  assert.equal(ui.w.localStorage.getItem('eh_theme'), 'light');
+  /* a page load in a browser that stored "light" / a damaged value */
+  const light = boot({}, '', { eh_theme: 'light' });
+  assert.equal(light.d.documentElement.dataset.theme, 'light');
+  light.$('#theme').click();
+  assert.equal(light.w.localStorage.getItem('eh_theme'), 'dark');
+  assert.equal(boot({}, '', { eh_theme: 'xyz' }).d.documentElement.dataset.theme, 'dark');
 });
 
 test('dashboard: numbers, chart, tables; no HTML injection', async () => {
@@ -270,7 +294,8 @@ test('settings page: fields loaded, typed JSON posted, errors shown', async () =
   await login(ui);
   const f = ui.$('#f-settings');
   await until(() => f.hostname.value === 'esphole', 'settings loaded');
-  assert.equal(f.upstreams.value, '1.1.1.1\n9.9.9.9');
+  assert.equal(f.upstreams.value, '', 'built-in servers are checkboxes, not text');
+  assert.equal(f.upstream_timeout_ms.max, '4000', 'same limit as settings_validate');
   assert.equal(f.cache_enabled.checked, true);
   assert.equal(f.block_mode.value, 'null');
   await until(() => ui.$('#t-diag').textContent.includes('4 MB'), 'diag');
@@ -286,14 +311,14 @@ test('settings page: fields loaded, typed JSON posted, errors shown', async () =
   f.static_ip.checked = false; change(f.static_ip);
   assert.ok(hidden('#s-block-ip') && hidden('#s-static-ip'));
   f.hostname.value = ' dns-2 ';
-  f.upstreams.value = '1.0.0.1, 8.8.8.8:5353\n\n';
+  f.upstreams.value = '8.8.8.8:5353\n\n';
   f.cache_enabled.checked = false;
   f.block_ttl.value = '30';
   submit(ui, f);
   await until(() => lastReq(ui, 'POST', '/api/settings'), 'settings post');
   const b = lastReq(ui, 'POST', '/api/settings').body;
   assert.equal(b.hostname, 'dns-2');
-  assert.deepEqual(b.upstreams, ['1.0.0.1', '8.8.8.8:5353']);
+  assert.deepEqual(b.upstreams, ['1.1.1.1', '9.9.9.9', '8.8.8.8:5353']);
   assert.equal(b.cache_enabled, false);
   assert.equal(b.block_ttl, 30);
   assert.equal(typeof b.tx_power, 'number');
@@ -312,6 +337,71 @@ test('settings page: fields loaded, typed JSON posted, errors shown', async () =
   submit(ui, pf);
   await until(() => visible(ui, 'p-login'), 'login after password change');
   assert.equal(ui.w.sessionStorage.getItem('eh_token'), null);
+  close(ui);
+});
+
+test('upstream servers: built-in checkboxes, order, limits, custom servers', async () => {
+  const ui = boot({}, '#settings');
+  await login(ui);
+  const f = ui.$('#f-settings');
+  await until(() => f.hostname.value === 'esphole', 'settings loaded');
+  const box = ip => ui.$(`#ups-list input[value="${ip}"]`);
+  const checked = () => ui.$$('#ups-list input').filter(i => i.checked).map(i => i.value);
+  const order = () => ui.$$('#ups-order li .mono').map(s => s.textContent);
+  const warn = () => (ui.$('#ups-warn').classList.contains('hidden') ? '' : ui.$('#ups-warn').textContent);
+  const custom = v => { f.upstreams.value = v; f.upstreams.dispatchEvent(new ui.w.Event('change')); };
+  const save = async () => {
+    const n = ui.mock.state.requests.length;
+    submit(ui, f);
+    await until(() => ui.mock.state.requests.slice(n).some(r => r.method === 'POST' && r.path === '/api/settings'), 'post');
+    return lastReq(ui, 'POST', '/api/settings').body.upstreams;
+  };
+  assert.equal(ui.$$('#ups-list input').length, 10);
+  assert.deepEqual(checked(), ['1.1.1.1', '9.9.9.9']);
+  assert.deepEqual(order(), ['1.1.1.1', '9.9.9.9']);
+  assert.equal(warn(), '');
+  /* the last server cannot be switched off, one server has no backup */
+  box('1.1.1.1').click();
+  assert.deepEqual(order(), ['9.9.9.9']);
+  assert.ok(box('9.9.9.9').disabled);
+  box('9.9.9.9').click();
+  assert.deepEqual(checked(), ['9.9.9.9']);
+  assert.match(warn(), /No backup/);
+  /* three servers: the rest is locked, the selected ones can be switched off */
+  box('8.8.8.8').click();
+  box('1.1.1.1').click();
+  assert.equal(warn(), '');
+  assert.ok(box('8.8.4.4').disabled);
+  assert.ok(!box('8.8.8.8').disabled);
+  /* the order is the priority and is what gets saved */
+  ui.$$('#ups-order button')[1].click();
+  assert.deepEqual(order(), ['1.1.1.1', '9.9.9.9', '8.8.8.8']);
+  assert.deepEqual(await save(), ['1.1.1.1', '9.9.9.9', '8.8.8.8']);
+  await until(() => ui.mock.state.settings.upstreams.length === 3, 'saved');
+  await new Promise(r => setTimeout(r, 50)); /* the page reloads the settings after saving */
+  /* custom servers: kept as text, a built-in address becomes a checkbox, duplicates and :53 dropped */
+  box('8.8.8.8').click();
+  box('9.9.9.9').click();
+  custom('192.168.1.10:5335, 1.0.0.1:53\n1.1.1.1');
+  assert.deepEqual(order(), ['1.1.1.1', '192.168.1.10:5335', '1.0.0.1']);
+  assert.equal(f.upstreams.value, '192.168.1.10:5335');
+  assert.ok(box('1.0.0.1').checked);
+  ui.$$('#ups-order button')[0].click();
+  assert.deepEqual(order(), ['192.168.1.10:5335', '1.1.1.1', '1.0.0.1']);
+  /* text typed without leaving the field is saved too; too many are reported */
+  f.upstreams.value = '192.168.1.10:5335\n192.168.1.11';
+  assert.equal((await save()).length, 4);
+  assert.match(warn(), /at most 3/);
+  custom('<b>x</b>');
+  assert.equal(ui.$('#ups-order b'), null);
+  /* a stored custom-only setup is shown as such; emptying it warns */
+  box('1.1.1.1').click();
+  box('1.0.0.1').click();
+  custom('10.0.0.2');
+  assert.deepEqual(checked(), []);
+  custom('');
+  assert.match(warn(), /at least one/);
+  assert.ok(ui.$$('#ups-list input').every(i => !i.disabled));
   close(ui);
 });
 

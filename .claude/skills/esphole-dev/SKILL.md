@@ -11,7 +11,7 @@ Plan source: `ESP32_Mini_DNS_AdBlock_Plan_C3_S3.docx` (project root). User docs:
 ## Working rules (from the user)
 
 - Chat with the user in **Ukrainian**; code comments, commit messages, skills in English.
-- No `git commit`/`push` without an explicit "так" in the current conversation (the project is not a git repo yet).
+- **Commits**: only when the user asks for one (or says "так" to the question). Then commit directly to the current branch with a short one-line message in English (no task number, no `Co-Authored-By` or other Claude attribution), as the user's git identity. **Never push** as part of it: push only on a separate explicit request. Check `git status`/`git diff --stat` first: no secrets, build output or `node_modules`.
 - Ask before flashing a board or erasing flash.
 - No stubs/pseudocode: every change is built for C3 **and** S3, and behaviour is verified (host tests, host server or device). Don't claim hardware capabilities that aren't verified.
 - **Tests on every change (mandatory)**: each functional change, improvement or bug fix adds or extends tests for the changed behaviour (bug fix → a test that reproduced the bug), then `tools/run_tests.sh` must be fully green before the work is called done. Never weaken or delete a test to get green; if behaviour changed on purpose, change the test and tell the user. Details, file map and fixtures: **esphole-testing** skill (§0, §2).
@@ -65,7 +65,7 @@ Tasks / stacks / priorities: `dns_udp` 6144 p6, `dns_tcp` 4096 p5, `httpd` 6144 
 1. Field in `eh_settings_t` (`components/eh_app/include/settings.h`) or `dns_engine_cfg_t` (`dns_engine.h`, if the DNS engine uses it); bump `EH_SETTINGS_VERSION`.
 2. Default in `settings_defaults` / `dns_engine_default_config`; check in `settings_validate`; apply in `config_apply` (or the engine reads it from its config).
 3. `components/eh_app/settings_json.c`: `settings_write_json` (output) and `settings_from_json` (input, type + range check, error message). Export/import use the same functions automatically.
-4. `web/index.html`: an input with `name="<json key>"` inside `#f-settings` — `app.js` maps fields by name (checkbox → bool, number → Number, `upstreams` → array).
+4. `web/index.html`: an input with `name="<json key>"` inside `#f-settings` — `app.js` maps fields by name (checkbox → bool, number → Number; `upstreams` = array built from the `#ups-list` checkboxes + the custom textarea, see `UPS`/`setUps` in app.js). Keep the input `min`/`max` equal to `settings_validate`.
 5. Tests: `host/test_app.c` (default, validation limits, JSON round trip, wrong type/range errors); add the key to `GET /api/settings` in `web/test/api_contract.json` and to the mock's `settings`; `ui.test.mjs` settings test checks the form posts every contract key.
 6. `tools/run_tests.sh` green.
 
@@ -77,7 +77,7 @@ Tasks / stacks / priorities: `dns_udp` 6144 p6, `dns_tcp` 4096 p5, `httpd` 6144 
 
 **DNS behaviour change**: implement in `dns_engine.c`/`dns_msg.c`, add host tests (`test_engine.c` end-to-end through sockets — add a fake-upstream prefix if needed; `test_dns.c`/`test_edges.c` for wire format), add a check to `tools/device_test.py`, run `tools/run_tests.sh`, then on device.
 
-**Web UI change**: `web/index.html` + `app.js`; test in `web/test/ui.test.mjs` (DOM + request body); try it by hand with `node web/test/mock_device.mjs 8080`. Look at it in dark and light and at 320-1000 px wide (same-origin iframes of different widths work well); jsdom does not see layout. Below 900 px the sources table and below 640 px the log table turn into grids: a new column needs a class and a grid position in `style.css`.
+**Web UI change**: colours only through the CSS variables, defined twice in `style.css` (dark = `:root`, light = `:root[data-theme=light]`). `web/index.html` + `app.js`; test in `web/test/ui.test.mjs` (DOM + request body); try it by hand with `node web/test/mock_device.mjs 8080`. Look at it in dark and light and at 320-1000 px wide (same-origin iframes of different widths work well); jsdom does not see layout. Below 900 px the sources table and below 640 px the log table turn into grids: a new column needs a class and a grid position in `style.css`.
 
 **Blocklist format/parser change**: `domain.c` parser + `test_domain.c`; real-list test via `HOSTS=`; keep "no false positives" exact matching.
 

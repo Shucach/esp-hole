@@ -29,7 +29,7 @@ EH_HOSTS=$SCRATCH/dl/hosts tools/run_tests.sh      # + real StevenBlack list tes
 
 Needs `dangerouslyDisableSandbox: true` (the host tests bind fake DNS servers on 127.0.0.1, the builds need the IDF toolchain). Logs: `host/build/test-logs/*.log`; a failed step prints its log tail.
 
-Last known results (2026-12-18): host **4184 checks** with `EH_HOSTS`, 0 failures; API contract 13 endpoints / 170 members; web UI 10 tests; coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
+Last known results (2026-12-18): host **4184 checks** with `EH_HOSTS`, 0 failures; API contract 13 endpoints / 171 members; web UI 12 tests; coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
 
 StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATCH/dl/hosts https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts`. Reference: 2.77 MB, 91,974 valid, 0 invalid, 6,834 ignored; runs ≈ 1.13 MB (45 runs, 64 KB arena); merged ≈ 820 KB.
 

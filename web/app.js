@@ -8,6 +8,22 @@
   let timer = null;
   let authInfo = {};
 
+  /* ---- theme: dark unless the user switched to light in this browser ---- */
+  function setTheme(t) {
+    document.documentElement.dataset.theme = t;
+    const label = 'Switch to ' + (t === 'light' ? 'dark' : 'light') + ' theme';
+    $('#theme').title = label;
+    $('#theme').setAttribute('aria-label', label);
+  }
+  let theme = 'dark';
+  try { if (localStorage.getItem('eh_theme') === 'light') theme = 'light'; } catch (e) { /* storage blocked */ }
+  setTheme(theme);
+  $('#theme').addEventListener('click', () => {
+    theme = theme === 'light' ? 'dark' : 'light';
+    setTheme(theme);
+    try { localStorage.setItem('eh_theme', theme); } catch (e) { /* lasts until reload */ }
+  });
+
   function el(tag, props, ...kids) {
     const e = document.createElement(tag);
     if (props) for (const k in props) {
@@ -98,6 +114,8 @@
     page = p;
     $$('.page').forEach(s => s.classList.toggle('hidden', s.id !== 'p-' + p));
     $('#nav').classList.toggle('hidden', !authInfo.auth);
+    $('#logout').classList.toggle('hidden', !authInfo.auth);
+    if (p === 'login') $('#f-login').elements.password.focus();
     $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.page === p));
     const loaders = { dash: loadDash, log: loadLog, lists: loadLists, rules: loadRules, settings: loadSettings, setup: loadSetup };
     if (loaders[p]) loaders[p]();
@@ -111,13 +129,16 @@
   /* ---- login / setup ---- */
   $('#f-login').addEventListener('submit', async e => {
     e.preventDefault();
-    const pw = e.target.password.value;
+    const pw = e.target.password.value, btn = $('#f-login button');
+    $('#login-err').textContent = '';
+    btn.disabled = true; /* the password check takes a moment on the device */
     try {
       const j = await api('/api/login', { password: pw }, { noRedirect: true });
       token = j.token; sessionStorage.setItem('eh_token', token);
       e.target.reset();
       route();
-    } catch (err) { toast(err.message, true); }
+    } catch (err) { $('#login-err').textContent = err.message; }
+    btn.disabled = false;
   });
   $('#logout').addEventListener('click', async () => {
     try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
@@ -416,6 +437,49 @@
   }
   $('#s-block-mode').addEventListener('change', settingsState);
   $('#s-static').addEventListener('change', settingsState);
+
+  /* Upstream servers: the well-known ones are built in and only switched on
+   * or off, so they cannot be lost. `ups` holds the servers in use; its order
+   * matters, the firmware asks the first one that works. */
+  const UPS_MAX = 3; /* EH_DNS_MAX_UPSTREAMS */
+  const UPS = [
+    ['Cloudflare (DNSSEC)', '1.1.1.1', '1.0.0.1'],
+    ['Google (ECS, DNSSEC)', '8.8.8.8', '8.8.4.4'],
+    ['Quad9 (filtered, DNSSEC)', '9.9.9.9', '149.112.112.112'],
+    ['Quad9 (unfiltered, DNSSEC)', '9.9.9.10', '149.112.112.10'],
+    ['OpenDNS (ECS, DNSSEC)', '208.67.222.222', '208.67.220.220'],
+  ];
+  const upsName = ip => (UPS.find(p => p.includes(ip)) || [])[0];
+  const upsCustom = $('#f-settings').elements.upstreams;
+  let ups = [];
+  function setUps(list) {
+    ups = [...new Set(list.map(u => u.replace(/:53$/, '')))];
+    $$('#ups-list input').forEach(i => {
+      i.checked = ups.includes(i.value);
+      i.disabled = i.checked ? ups.length === 1 : ups.length >= UPS_MAX;
+    });
+    upsCustom.value = ups.filter(u => !upsName(u)).join('\n');
+    $('#ups-order').replaceChildren(...ups.map((u, n) => el('li', null,
+      el('span', { class: 'mono', text: u }), el('span', { class: 'muted small', text: upsName(u) || 'Custom' }),
+      n ? el('button', { class: 'secondary mini push', type: 'button', text: 'Make first',
+        onclick: () => setUps([u, ...ups.filter(x => x !== u)]) }) : null)));
+    const warn = !ups.length ? 'Select at least one server.'
+      : ups.length === 1 ? 'No backup: if this server fails, new names cannot be resolved. Select a second one.'
+        : ups.length > UPS_MAX ? 'Too many servers: at most ' + UPS_MAX + '.' : '';
+    $('#ups-warn').textContent = warn;
+    $('#ups-warn').classList.toggle('hidden', !warn);
+  }
+  function readCustomUps() {
+    const own = upsCustom.value.split(/[\s,]+/).filter(Boolean);
+    setUps([...ups.filter(u => upsName(u) || own.includes(u)), ...own]);
+  }
+  $('#ups-list').append(...UPS.map(([name, ...ips]) => el('div', { class: 'ups' }, el('span', { text: name }),
+    el('div', null, ...ips.map(ip => el('label', { class: 'inline' },
+      el('input', { type: 'checkbox', value: ip, 'aria-label': name + ' ' + ip,
+        onchange: e => setUps(e.target.checked ? [...ups, ip] : ups.filter(u => u !== ip)) }),
+      el('span', { class: 'mono', text: ip })))))));
+  upsCustom.addEventListener('change', readCustomUps);
+
   async function loadSettings() {
     let s, st;
     try { [s, st] = await Promise.all([api('/api/settings'), api('/api/status')]); } catch (e) { return; }
@@ -424,7 +488,7 @@
       const i = f.elements[k];
       if (!i) continue;
       if (i.type === 'checkbox') i.checked = !!s[k];
-      else if (k === 'upstreams') i.value = s[k].join('\n');
+      else if (k === 'upstreams') setUps(s[k]);
       else i.value = s[k];
     }
     settingsState();
@@ -434,11 +498,12 @@
   $('#f-settings').addEventListener('submit', async e => {
     e.preventDefault();
     const f = e.target, o = {};
+    readCustomUps();
     for (const i of f.elements) {
       if (!i.name) continue;
       if (i.type === 'checkbox') o[i.name] = i.checked;
       else if (i.type === 'number') o[i.name] = Number(i.value);
-      else if (i.name === 'upstreams') o[i.name] = i.value.split(/[\s,]+/).filter(Boolean);
+      else if (i.name === 'upstreams') o[i.name] = ups;
       else o[i.name] = i.value.trim();
     }
     if (await act(() => api('/api/settings', o))) loadSettings();

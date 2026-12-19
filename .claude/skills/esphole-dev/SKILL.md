@@ -6,7 +6,7 @@ description: Architecture map, invariants and step-by-step recipes for changing 
 # EspHole: development guide
 
 Read `STATUS.md` (same folder) first: what is verified, what is not, open risks, ideas backlog.
-Plan source: `ESP32_Mini_DNS_AdBlock_Plan_C3_S3.docx` (project root). User docs: `README.md` (Ukrainian).
+Plan source: `ESP32_Mini_DNS_AdBlock_Plan_C3_S3.docx` (project root, local only, git-ignored). User docs: `README.md` (English).
 
 ## Working rules (from the user)
 

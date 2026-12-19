@@ -38,3 +38,6 @@ __pycache__/
 
 # Office lock files
 ~$*
+
+# Local planning document (not published)
+*.docx

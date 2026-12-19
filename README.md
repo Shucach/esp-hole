@@ -1,93 +1,93 @@
-# EspHole — DNS-блокувальник реклами на ESP32
+# EspHole — DNS ad blocker on an ESP32
 
-EspHole — це DNS-сервер для домашньої мережі на мікроконтролері ESP32. Він відповідає на DNS-запити всіх пристроїв, блокує домени реклами й трекерів зі списків (StevenBlack тощо) і пересилає решту запитів до upstream-резолверів (за замовчуванням Cloudflare 1.1.1.1 та Quad9 9.9.9.9).
+EspHole is a DNS server for the home network that runs on an ESP32 microcontroller. It answers DNS queries from every device, blocks ad and tracker domains from blocklists (StevenBlack and others) and forwards all other queries to upstream resolvers (Cloudflare 1.1.1.1 and Quad9 9.9.9.9 by default).
 
-| Профіль | Плата | Flash | RAM | Статус |
+| Profile | Board | Flash | RAM | Status |
 |---|---|---|---|---|
-| **Base** | ESP32-C3 SuperMini | 4 MB | 400 KB (без PSRAM) | основна ціль |
-| **Extended** | ESP32-S3 (N8/N16, опц. PSRAM) | 8 MB+ | 512 KB + PSRAM | компілюється з тим самим кодом, більші ліміти |
+| **Base** | ESP32-C3 SuperMini | 4 MB | 400 KB (no PSRAM) | main target |
+| **Extended** | ESP32-S3 (N8/N16, optional PSRAM) | 8 MB+ | 512 KB + PSRAM | builds from the same code, higher limits |
 
 ---
 
-## 1. Можливості
+## 1. Features
 
 **DNS**
-- UDP і TCP на порту 53, IPv4; записи A, AAAA, CNAME, HTTPS/SVCB, PTR, TXT, будь-які інші — прозоро.
-- Блокування: `0.0.0.0` / `::` (типово), NXDOMAIN, NODATA або власна IP. Заблоковані відповіді мають TTL 2 с і EDNS-код EDE 15 «Blocked».
-- Перевірка CNAME-ланцюжків: якщо дозволений домен через CNAME веде на заблокований — блокується.
-- Кеш з TTL (LRU, 3 класи слотів), serve-stale (RFC 8767), коли upstream недоступний.
-- До 3 upstream-серверів, повтори з failover, позначення сервера «down», SERVFAIL/REFUSED → інший сервер, рандомні ID і перевірка джерела відповіді (захист від spoofing).
-- Обмеження швидкості на клієнта (1000 запитів / 60 с), лише локальні клієнти (за замовчуванням вимкнено — налаштовується).
-- Власні імена: `esphole` та `esphole.lan` → IP пристрою (і зворотний PTR).
-- Canary-домени (`use-application-dns.net`, iCloud Private Relay) → NXDOMAIN, щоб браузери не обходили фільтр через DoH.
-- Зворотні запити для приватних мереж не пересилаються назовні (bogus-priv).
-- Захист від DNS-петлі: upstream не може бути адресою самого EspHole або шлюзу.
+- UDP and TCP on port 53, IPv4; A, AAAA, CNAME, HTTPS/SVCB, PTR, TXT and any other record types are passed through transparently.
+- Blocking: `0.0.0.0` / `::` (default), NXDOMAIN, NODATA or a custom IP. Blocked answers have a TTL of 2 s and the EDNS code EDE 15 "Blocked".
+- CNAME chain inspection: if an allowed domain leads to a blocked one through a CNAME, it is blocked.
+- TTL-aware cache (LRU, 3 slot classes), serve-stale (RFC 8767) when the upstream is unavailable.
+- Up to 3 upstream servers, retries with failover, marking a server as "down", SERVFAIL/REFUSED → another server, random IDs and response source checks (anti-spoofing).
+- Per-client rate limiting (1000 queries / 60 s), local clients only (off by default, configurable).
+- Own names: `esphole` and `esphole.lan` → device IP (and the reverse PTR).
+- Canary domains (`use-application-dns.net`, iCloud Private Relay) → NXDOMAIN, so that browsers do not bypass the filter via DoH.
+- Reverse lookups for private networks are not forwarded outside (bogus-priv).
+- DNS loop protection: an upstream cannot be the address of EspHole itself or of the gateway.
 
-**Списки блокування**
-- Формати: hosts (`0.0.0.0 domain`), простий список доменів, Adblock `||domain^` (wildcard). Автовизначення.
-- До 4 джерел (C3) / 8 (S3), лише HTTPS з перевіркою сертифіката (вбудований CA-bundle).
-- Оновлення за розкладом (типово щодня о 03:00 за місцевим часом; година та інтервал — у розділі Lists) і вручну. Пропущена ніч (плата вимкнена, немає мережі) — чекає наступної, якщо списки не старші за 3 доби. Умовні запити (ETag / Last-Modified) — якщо список не змінився, flash не перезаписується.
-- Валідація: HTTP 200, повне завантаження, ≤16 MB, ≤5 хв, ≤3 редиректи (тільки на https), невалідних рядків менше ніж валідних, захист від обрізаного списку (якщо список зменшився більш ніж у 4 рази — відхиляється).
-- Атомарна заміна: нова база будується в неактивному слоті flash (A/B), активується лише після перевірки CRC. При будь-якій помилці лишається попередня база. Після перезавантаження/збою живлення — вибирається остання валідна база.
-- Точне порівняння доменів (без хешів) → немає хибних спрацювань через колізії.
+**Blocklists**
+- Formats: hosts (`0.0.0.0 domain`), plain domain list, Adblock `||domain^` (wildcard). Detected automatically.
+- Up to 4 sources (C3) / 8 (S3), HTTPS only, with certificate verification (built-in CA bundle).
+- Updates on a schedule (daily at 03:00 local time by default; the hour and the interval are set on the Lists page) and on demand. A missed night (board powered off, no network) waits for the next one unless the lists are older than 3 days. Conditional requests (ETag / Last-Modified): if a list has not changed, the flash is not rewritten.
+- Validation: HTTP 200, complete download, ≤16 MB, ≤5 min, ≤3 redirects (https only), fewer invalid lines than valid ones, protection against a truncated list (rejected if the list shrank by more than a factor of 4).
+- Atomic replacement: the new database is built in the inactive flash slot (A/B) and activated only after a CRC check. On any error the previous database stays. After a reboot or a power failure the latest valid database is selected.
+- Exact domain comparison (no hashes) → no false positives caused by collisions.
 
-**Правила користувача**
-- Білий список (allow) і чорний список (deny), до 256 правил кожен (C3), `example.com` або `*.example.com` (wildcard покриває і сам домен, і всі піддомени).
-- Пріоритет: найконкретніше правило користувача виграє (точне ім'я > довший wildcard > коротший wildcard); при рівності — allow. Будь-яке правило allow перекриває списки блокування; deny блокує завжди.
+**User rules**
+- Allowlist and denylist, up to 256 rules each (C3), `example.com` or `*.example.com` (a wildcard covers both the domain itself and all its subdomains).
+- Priority: the most specific user rule wins (exact name > longer wildcard > shorter wildcard); on a tie, allow wins. Any allow rule overrides the blocklists; deny always blocks.
 
-**Web-інтерфейс** (`http://<IP>/` або `http://esphole/`)
-- Dashboard: статистика, графік за 24 год, топ доменів / заблокованих / клієнтів, стан системи, upstream.
-- Журнал запитів з фільтром і кнопками «Allow / Block» в один клік.
-- Blocklists: джерела, стан бази, прогрес оновлення.
-- Rules: allow/deny, масове редагування, перевірка домену («чому заблоковано»).
-- Settings: DNS (вбудовані Cloudflare, Google, Quad9, OpenDNS галочками + власні сервери, до 3 одночасно; перший у списку — основний, решта — резерв), мережа (статична IP), NTP/часовий пояс, Wi-Fi, пароль, експорт/імпорт конфігурації, очищення кешу/журналу, перезапуск, factory reset, діагностика (heap, стеки задач, crash dump).
-- Вхід за паролем адміністратора (PBKDF2-SHA256), токен-сесії, обмеження спроб входу, доступ лише з локальної мережі, CSP-заголовки.
+**Web interface** (`http://<IP>/` or `http://esphole/`)
+- Dashboard: statistics, 24-hour chart, top domains / blocked domains / clients, system state, upstreams.
+- Query log with a filter and one-click "Allow / Block" buttons.
+- Blocklists: sources, database state, update progress.
+- Rules: allow/deny, bulk editing, domain check ("why is it blocked").
+- Settings: DNS (built-in Cloudflare, Google, Quad9, OpenDNS as checkboxes + custom servers, up to 3 at a time; the first in the list is the primary, the rest are backups), network (static IP), NTP/time zone, Wi-Fi, password, configuration export/import, cache/log clearing, reboot, factory reset, diagnostics (heap, task stacks, crash dump).
+- Administrator password login (PBKDF2-SHA256), token sessions, login attempt limiting, access from the local network only, CSP headers.
 
-**Надійність**
-- Watchdog задач (15 с), моніторинг «серцебиття» DNS-задачі, перезапуск при зависанні.
-- Brownout-детектор, причина перезавантаження в інтерфейсі, crash dump у flash.
-- Wi-Fi: автоперепідключення з backoff, recovery-AP після 5 хв без мережі, перезавантаження після 1 год без мережі.
-- Офлайн: працює з останньою збереженою базою; кеш + serve-stale.
-- Без телеметрії. Вихідні з'єднання — лише до upstream DNS, NTP і URL списків.
+**Reliability**
+- Task watchdog (15 s), DNS task heartbeat monitoring, restart on a hang.
+- Brownout detector, reset reason shown in the interface, crash dump in flash.
+- Wi-Fi: automatic reconnection with backoff, recovery AP after 5 min without a network, reboot after 1 h without a network.
+- Offline: keeps working with the last saved database; cache + serve-stale.
+- No telemetry. Outgoing connections go only to the upstream DNS servers, NTP and the blocklist URLs.
 
 ---
 
-## 2. Апаратна частина
+## 2. Hardware
 
 ### ESP32-C3 SuperMini
 
-Жодних додаткових компонентів чи пайки не потрібно — лише USB-C кабель і блок живлення 5 В (≥ 500 мА).
+No extra components or soldering needed: just a USB-C cable and a 5 V power supply (≥ 500 mA).
 
-| Елемент | GPIO | Призначення |
+| Element | GPIO | Purpose |
 |---|---|---|
-| Синій світлодіод | GPIO8 (активний LOW) | індикація стану |
-| Кнопка BOOT | GPIO9 | 3 с — запуск setup-AP; 10 с — factory reset |
-| USB-C | USB Serial/JTAG | живлення, прошивка, консоль |
+| Blue LED | GPIO8 (active LOW) | status indication |
+| BOOT button | GPIO9 | 3 s — start the setup AP; 10 s — factory reset |
+| USB-C | USB Serial/JTAG | power, flashing, console |
 
-**Індикація світлодіода**
+**LED patterns**
 
-| Патерн | Значення |
+| Pattern | Meaning |
 |---|---|
-| Короткий спалах раз на 3 с | працює, Wi-Fi підключено |
-| Подвійний спалах | немає з'єднання з Wi-Fi |
-| Швидке блимання | лише точка доступу налаштування |
-| Горить постійно (кнопка утримується) | відпустіть зараз → setup-AP |
-| Мерехтить (кнопка утримується > 8 с) | ще 2 с → factory reset |
+| Short flash every 3 s | running, Wi-Fi connected |
+| Double flash | no Wi-Fi connection |
+| Fast blinking | setup access point only |
+| Constantly on (button held) | release now → setup AP |
+| Flickering (button held > 8 s) | 2 more seconds → factory reset |
 
-**Важливо про SuperMini:** у багатьох платах антена погано узгоджена, і на повній потужності передавача Wi-Fi не підключається або часто відпадає. Тому типова потужність TX — **8,5 dBm** (змінюється в Settings, 2–21 dBm). Розміщуйте плату подалі від металу та USB-хаба, антеною (керамічний чіп біля краю) до роутера.
+**Important note about the SuperMini:** on many boards the antenna is poorly matched, and at full transmit power Wi-Fi does not connect or drops often. The default TX power is therefore **8.5 dBm** (adjustable in Settings, 2–21 dBm). Keep the board away from metal and USB hubs, with the antenna (the ceramic chip near the edge) facing the router.
 
 ### ESP32-S3
 
-Профіль Extended: LED не використовується (на багатьох платах це адресний RGB), кнопка BOOT = GPIO0. Змінюється в `idf.py menuconfig` → *EspHole board*.
+Extended profile: the LED is not used (on many boards it is an addressable RGB LED), BOOT button = GPIO0. Can be changed in `idf.py menuconfig` → *EspHole board*.
 
 ---
 
-## 3. Збирання і прошивка
+## 3. Building and flashing
 
-Потрібен ESP-IDF **v5.5** (перевірено на v5.5.7).
+Requires ESP-IDF **v5.5** (tested with v5.5.7).
 
 ```bash
-. ~/esp/esp-idf-v5.5.7/export.sh        # у bash
+. ~/esp/esp-idf-v5.5.7/export.sh        # in bash
 cd esp-hole
 
 # ESP32-C3 SuperMini
@@ -95,40 +95,40 @@ idf.py set-target esp32c3
 idf.py build
 idf.py -p /dev/cu.usbmodem* flash monitor
 
-# ESP32-S3 (окрема тека збірки)
+# ESP32-S3 (separate build directory)
 idf.py -B build-s3 -D SDKCONFIG=build-s3/sdkconfig -D IDF_TARGET=esp32s3 build
 idf.py -B build-s3 -p /dev/cu.usbmodem* flash monitor
 ```
 
-Якщо плата не входить у режим прошивки: утримуйте BOOT, натисніть і відпустіть RESET, відпустіть BOOT.
+If the board does not enter download mode: hold BOOT, press and release RESET, release BOOT.
 
-`sdkconfig` генерується з `sdkconfig.defaults` + `sdkconfig.defaults.<target>`. Після зміни defaults видаліть `sdkconfig`, щоб він перегенерувався.
+`sdkconfig` is generated from `sdkconfig.defaults` + `sdkconfig.defaults.<target>`. After changing the defaults, delete `sdkconfig` so that it is regenerated.
 
-### Розмітка flash (C3, 4 MB)
+### Flash layout (C3, 4 MB)
 
-| Розділ | Зміщення | Розмір | Вміст |
+| Partition | Offset | Size | Contents |
 |---|---|---|---|
-| nvs | 0x9000 | 24 KB | налаштування, Wi-Fi, хеш пароля, метадані джерел |
-| phy_init | 0xF000 | 4 KB | калібрування радіо |
-| factory | 0x10000 | 1,25 MB | прошивка (~1,1 MB, 12 % запасу) |
-| rules | 0x150000 | 64 KB | NVS з правилами allow/deny |
-| coredump | 0x160000 | 64 KB | дамп після збою |
-| bl_a | 0x170000 | 1,28 MB | слот A бази блокування |
-| bl_b | 0x2B8000 | 1,28 MB | слот B бази блокування |
+| nvs | 0x9000 | 24 KB | settings, Wi-Fi, password hash, source metadata |
+| phy_init | 0xF000 | 4 KB | radio calibration |
+| factory | 0x10000 | 1.25 MB | firmware (~1.1 MB, 12 % free) |
+| rules | 0x150000 | 64 KB | NVS with the allow/deny rules |
+| coredump | 0x160000 | 64 KB | dump after a crash |
+| bl_a | 0x170000 | 1.28 MB | blocklist database slot A |
+| bl_b | 0x2B8000 | 1.28 MB | blocklist database slot B |
 
-S3 (8 MB): factory 2 MB, слоти по 2,9 MB.
+S3 (8 MB): factory 2 MB, slots of 2.9 MB each.
 
 ---
 
-## 4. Перше налаштування
+## 4. First-time setup
 
-1. Увімкніть пристрій. Без збереженого Wi-Fi він створює точку доступу **`EspHole-XXXX`**, пароль **`esphole-setup`**.
-2. Підключіться до неї телефоном/ноутбуком — відкриється сторінка налаштування (captive portal) або зайдіть на `http://192.168.4.1/`.
-3. Задайте **пароль адміністратора** (8–64 символи), оберіть Wi-Fi мережу (кнопка Scan) і введіть пароль.
-4. Пристрій підключиться до роутера; через 2 хв після успішного підключення setup-AP вимкнеться.
-5. Дізнайтесь IP пристрою (список клієнтів у роутері, `status` в консолі або `http://esphole/` з комп'ютера, що вже використовує EspHole як DNS).
+1. Power on the device. Without saved Wi-Fi credentials it creates an access point **`EspHole-XXXX`** with the password **`esphole-setup`**.
+2. Connect to it with a phone or laptop: the setup page opens (captive portal), or go to `http://192.168.4.1/`.
+3. Set the **administrator password** (8–64 characters), choose a Wi-Fi network (Scan button) and enter its password.
+4. The device connects to the router; the setup AP turns off 2 min after a successful connection.
+5. Find out the device IP (the client list in the router, `status` in the console, or `http://esphole/` from a computer that already uses EspHole as its DNS).
 
-**Альтернатива — через USB-консоль** (`idf.py monitor`):
+**Alternative: the USB console** (`idf.py monitor`):
 
 ```
 esphole> wifi MyNetwork MyPassword
@@ -136,161 +136,163 @@ esphole> passwd MyAdminPassword
 esphole> status
 ```
 
-### Налаштування роутера
+### Router configuration
 
-1. **Зарезервуйте IP** для EspHole у DHCP-сервері роутера (за MAC-адресою — видно в Settings → Wi-Fi). Або задайте статичну IP в Settings → Network (EspHole перевіряє її на конфлікт через ARP).
-2. У налаштуваннях **DHCP-сервера** роутера вкажіть IP EspHole як **DNS-сервер** (єдиний; другим DNS не ставте публічний резолвер — інакше клієнти частину запитів відправлятимуть повз фільтр).
-3. Перепідключіть пристрої (або дочекайтеся оновлення DHCP-оренди).
-4. Перевірка: `nslookup doubleclick.net <IP>` → `0.0.0.0`.
+1. **Reserve an IP** for EspHole in the router's DHCP server (by MAC address, shown in Settings → Wi-Fi). Or set a static IP in Settings → Network (EspHole checks it for conflicts via ARP).
+2. In the router's **DHCP server** settings, enter the EspHole IP as the **DNS server** (the only one; do not set a public resolver as the second DNS, otherwise clients will send some of their queries past the filter).
+3. Reconnect the devices (or wait for the DHCP lease to renew).
+4. Check: `nslookup doubleclick.net <IP>` → `0.0.0.0`.
 
-> EspHole **не** є DHCP-сервером і не маршрутизує трафік — лише DNS.
+> EspHole is **not** a DHCP server and does not route traffic; it only does DNS.
 
 ---
 
-## 5. Використання
+## 5. Usage
 
-### Web-інтерфейс
+### Web interface
 
-`http://<IP>/` — див. розділ 1. Сесія живе 1 год без активності. Після 5 невдалих входів — блокування з наростаючою затримкою (30 с … 15 хв).
+`http://<IP>/` — see section 1. A session lives for 1 h without activity. After 5 failed logins, access is locked with an increasing delay (30 s … 15 min).
 
-### USB-консоль
+### USB console
 
-| Команда | Дія |
+| Command | Action |
 |---|---|
-| `status` | стан Wi-Fi, бази, DNS, upstream, пам'яті |
-| `wifi <ssid> [pass]` | задати Wi-Fi |
-| `passwd <пароль>` | задати пароль адміністратора (відновлення доступу) |
-| `update [force]` | оновити списки зараз |
-| `block on\|off\|pause <с>` | керування блокуванням |
-| `check <домен>` | чи буде заблоковано і чому |
-| `log [n]` | останні запити |
-| `upstream [ip ...]` | показати/задати upstream DNS |
-| `allow add\|del <домен>`, `deny add\|del <домен>` | правила |
-| `flush` | очистити DNS-кеш |
-| `tasks` | задачі та запас стеку |
-| `reboot`, `factory_reset YES` | перезапуск / скидання |
+| `status` | state of Wi-Fi, database, DNS, upstreams, memory |
+| `wifi <ssid> [pass]` | set Wi-Fi credentials |
+| `passwd <password>` | set the administrator password (access recovery) |
+| `update [force]` | update the lists now |
+| `block on\|off\|pause <s>` | control blocking |
+| `check <domain>` | whether a domain would be blocked, and why |
+| `log [n]` | latest queries |
+| `upstream [ip ...]` | show/set the upstream DNS servers |
+| `allow add\|del <domain>`, `deny add\|del <domain>` | rules |
+| `flush` | clear the DNS cache |
+| `tasks` | tasks and stack headroom |
+| `reboot`, `factory_reset YES` | restart / reset |
 
-### Відновлення
+### Recovery
 
-- Забули пароль: USB-консоль → `passwd <новий>`.
-- Не можете підключитися: утримуйте BOOT 3 с → setup-AP `EspHole-XXXX`.
-- Повне скидання: BOOT 10 с, або консоль `factory_reset YES`, або Settings → Factory reset. Стирає Wi-Fi, пароль, налаштування, правила і бази.
-- Прошивка завжди можлива через USB (ROM-завантажувач).
+- Forgotten password: USB console → `passwd <new>`.
+- Cannot connect: hold BOOT for 3 s → setup AP `EspHole-XXXX`.
+- Full reset: BOOT for 10 s, or `factory_reset YES` in the console, or Settings → Factory reset. Erases Wi-Fi, password, settings, rules and databases.
+- Flashing over USB is always possible (ROM bootloader).
 
 ### HTTP API
 
-Всі запити, крім `/api/auth`, `/api/login` і (до встановлення пароля) `/api/setup*`, вимагають заголовок `Authorization: Bearer <token>`.
+All requests except `/api/auth`, `/api/login` and (until a password is set) `/api/setup*` require the `Authorization: Bearer <token>` header.
 
-| Метод | Шлях | Опис |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/auth` | стан: потрібне налаштування / авторизовано |
+| GET | `/api/auth` | state: setup required / authorized |
 | POST | `/api/login` `{password}` | → `{token}` |
-| POST | `/api/logout` | завершити сесію |
-| POST | `/api/setup` `{ssid,pass,admin_password}` | первинне налаштування / зміна Wi-Fi |
-| GET | `/api/setup/scan` | сканування Wi-Fi |
-| GET | `/api/status` | усі лічильники та стан |
-| GET | `/api/history` | 144 × 10 хв (всього / заблоковано) |
-| GET | `/api/top` | топ доменів / заблокованих / клієнтів |
-| GET | `/api/log?n=&before=&filter=blocked\|allowed&q=` | журнал запитів |
-| POST | `/api/log/clear`, `/api/cache/flush` | очищення |
-| GET/POST | `/api/settings` | налаштування |
-| GET/POST | `/api/lists` | джерела списків + розклад |
-| POST | `/api/update` `{force}` | запуск оновлення |
-| GET | `/api/rules`; POST `{list,op:add\|remove\|set,domain\|text}` | правила |
-| POST | `/api/blocking` `{enabled,pause}` | увімк./вимк./пауза |
-| GET | `/api/check?domain=` | перевірка домену |
-| POST | `/api/password` `{old,new}` | зміна пароля |
-| GET | `/api/export`; POST `/api/import` | резервна копія конфігурації (без паролів) |
-| GET | `/api/diag`; POST `/api/coredump/erase` | діагностика |
+| POST | `/api/logout` | end the session |
+| POST | `/api/setup` `{ssid,pass,admin_password}` | first-time setup / change Wi-Fi |
+| GET | `/api/setup/scan` | Wi-Fi scan |
+| GET | `/api/status` | all counters and state |
+| GET | `/api/history` | 144 × 10 min (total / blocked) |
+| GET | `/api/top` | top domains / blocked domains / clients |
+| GET | `/api/log?n=&before=&filter=blocked\|allowed&q=` | query log |
+| POST | `/api/log/clear`, `/api/cache/flush` | clearing |
+| GET/POST | `/api/settings` | settings |
+| GET/POST | `/api/lists` | list sources + schedule |
+| POST | `/api/update` `{force}` | start an update |
+| GET | `/api/rules`; POST `{list,op:add\|remove\|set,domain\|text}` | rules |
+| POST | `/api/blocking` `{enabled,pause}` | on / off / pause |
+| GET | `/api/check?domain=` | domain check |
+| POST | `/api/password` `{old,new}` | change the password |
+| GET | `/api/export`; POST `/api/import` | configuration backup (without passwords) |
+| GET | `/api/diag`; POST `/api/coredump/erase` | diagnostics |
 | POST | `/api/reboot`; `/api/factory-reset` `{confirm:"RESET"}` | |
 
 ---
 
-## 6. Архітектура
+## 6. Architecture
 
 ```
-                 ┌──────────────────────── ESP32-C3 ─────────────────────────┐
- клієнти LAN ───►│ dns_udp (prio 6) ──► rules ─► gravity (mmap flash) ─► cache │
+                 ┌──────────────────────── ESP32-C3 ───────────────────────────┐
+ LAN clients ───►│ dns_udp (prio 6) ──► rules ─► gravity (mmap flash) ─► cache │
    UDP/TCP 53    │ dns_tcp (prio 5)     │                                      │──► upstream DNS
                  │                      └─► pending table ── retry/failover ───│    (UDP/TCP 53)
                  │ httpd (prio 4) ── web UI / JSON API                         │
- браузер ───────►│ monitor (prio 4): LED, кнопка, watchdog DNS, Wi-Fi, розклад │
-                 │ updater (prio 3, на вимогу): HTTPS ─► parser ─► bldb builder│──► HTTPS списки
+ browser ───────►│ monitor (prio 4): LED, button, DNS watchdog, Wi-Fi, schedule│
+                 │ updater (prio 3, on demand): HTTPS ─► parser ─► bldb builder│──► HTTPS lists
                  │ console (USB Serial/JTAG)                                   │
                  └─────────────────────────────────────────────────────────────┘
 ```
 
-**Каталоги**
+**Directories**
 
-| Шлях | Вміст |
+| Path | Contents |
 |---|---|
-| `components/eh_core/` | платформонезалежне ядро: `domain` (нормалізація, парсер списків), `bldb` (формат бази на flash), `gravity` (A/B слоти), `dns_msg` (парсер/генератор DNS), `dns_engine` (сервер, форвардер), `dns_cache`, `rules`, `qlog` (журнал і статистика), `plat_esp.c` (FreeRTOS-адаптер) |
-| `main/` | ESP-IDF частина: `config` (NVS), `wifi_mgr`, `time_sync` (SNTP), `storage` (розділи flash), `updater`, `web`, `console`, `monitor`, `app_main` |
-| `web/` | статичний UI (HTML/JS/CSS), gzip і вбудовується у прошивку при збиранні |
-| `host/` | тести ядра на macOS/Linux (ASan/UBSan) і `eh_server` — те саме ядро як DNS-сервер на ПК |
+| `components/eh_core/` | platform-independent core: `domain` (normalization, list parser), `bldb` (on-flash database format), `gravity` (A/B slots), `dns_msg` (DNS parser/generator), `dns_engine` (server, forwarder), `dns_cache`, `rules`, `qlog` (log and statistics), `plat_esp.c` (FreeRTOS adapter) |
+| `components/eh_app/` | application logic without hardware dependencies: `settings`, `settings_json`, `jw` (JSON writer), `netutil`, `auth` (sessions, login limiting), `upd_policy` (update schedule and limits), `ui_logic` |
+| `main/` | ESP-IDF part: `config` (NVS), `wifi_mgr`, `time_sync` (SNTP), `storage` (flash partitions), `updater`, `web`, `console`, `monitor`, `app_main` |
+| `web/` | static UI (HTML/JS/CSS), gzipped and embedded into the firmware at build time |
+| `host/` | core tests on macOS/Linux (ASan/UBSan) and `eh_server`, the same core running as a DNS server on a PC |
+| `tools/` | test runner, static checks, on-device test script |
 
-**База блокування (bldb).** Домени зберігаються як «перевернуті» ключі (`ads.example.com` → `com.example.ads`, wildcard — з крапкою в кінці), відсортовані й стиснуті front-coding блоками по 64 ключі. Пошук — бінарний пошук по індексу блоків + лінійне декодування блоку, прямо з memory-mapped flash, **0 байт RAM** на базу. Побудова: ключі накопичуються в RAM-арені (до 64 KB, розмір підбирається за вільною пам'яттю), сортуються і пишуться відсортованими серіями в неактивний слот; після коміту (заголовок з CRC пишеться останнім) база вже робоча, далі k-way merge у другий слот стискає її (StevenBlack: 1,13 MB серій → 820 KB). Записи у flash — лише при реальній зміні списків.
+**Blocklist database (bldb).** Domains are stored as "reversed" keys (`ads.example.com` → `com.example.ads`, a wildcard has a trailing dot), sorted and front-coded in blocks of 64 keys. A lookup is a binary search over the block index plus linear decoding of one block, straight from memory-mapped flash, with **0 bytes of RAM** used for the database. Building: keys are collected in a RAM arena (up to 64 KB, sized to the free memory), sorted and written as sorted runs to the inactive slot; after the commit (the header with the CRC is written last) the database is already usable, and then a k-way merge into the other slot compacts it (StevenBlack: 1.13 MB of runs → 820 KB). Flash is written only when the lists have really changed.
 
-**Ємність (C3, слот 1,28 MB):** обмежує фаза серій (≈ 12 байт/домен) — залежно від списку ≈ 75–105 тис. доменів сумарно з усіх джерел (довші імена займають більше, повтори між списками теж рахуються). StevenBlack unified (~92 тис.) вміщується; великі набори (OISD full, HaGeZi Pro) — тільки на профілі S3 (слот 2,9 MB, ≈ 240 тис.). Якщо списки не вміщуються, оновлення завершується помилкою «database capacity exceeded», а попередня база лишається активною.
+**Capacity (C3, 1.28 MB slot):** the limit is the runs phase (≈ 12 bytes/domain); depending on the list this gives ≈ 75–105 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). StevenBlack unified (~92 thousand) fits; large sets (OISD full, HaGeZi Pro) fit only on the S3 profile (2.9 MB slot, ≈ 240 thousand). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
 
-**Пам'ять (C3):** статично зайнято ~125 KB DRAM з 321 KB; DNS-шлях працює без malloc у гарячому циклі (статична таблиця очікуваних запитів на 48 записів, кеш ~32 KB, журнал 200 записів). Під час перебудови бази TLS (пік ~40 KB) і арена (~25–30 KB) не вміщуються разом із кешем, тому на час завантаження списків (~40 с) DNS-кеш тимчасово звільняється, а запити йдуть напряму до upstream; вільної купи лишається не менше ~27 KB (виміряно).
-
----
-
-## 7. Обмеження
-
-- IPv4-транспорт (AAAA-записи обслуговуються; слухати по IPv6 — ні).
-- Немає DoH/DoT до upstream (класичний DNS на 53 порт). Клієнти з власним DoH/DoT (Chrome «Secure DNS» з ручним провайдером, Android Private DNS, VPN) обходять будь-який DNS-фільтр — це потрібно вимикати на пристроях або блокувати на роутері.
-- Регулярні вирази й cosmetic-правила Adblock ігноруються.
-- Час журналу в UI — після синхронізації NTP; до того — від старту.
-- Один TCP-клієнт DNS одночасно (TCP використовується рідко — лише для великих відповідей).
-- Продуктивність C3: сотні запитів/с з кешу; для домашньої мережі (десятки пристроїв) запас великий.
+**Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~27 KB of heap stays free (measured).
 
 ---
 
-## 8. Тестування
+## 7. Limitations
 
-**Усі тести без плати однією командою:**
+- IPv4 transport (AAAA records are served; listening on IPv6 is not supported).
+- No DoH/DoT to the upstream (classic DNS on port 53). Clients with their own DoH/DoT (Chrome "Secure DNS" with a manually chosen provider, Android Private DNS, VPN) bypass any DNS filter; this has to be turned off on the devices or blocked on the router.
+- Regular expressions and cosmetic Adblock rules are ignored (cosmetic rules have no meaning at the DNS level).
+- Log time in the UI is valid after NTP synchronization; before that it is counted from start-up.
+- One DNS TCP client at a time (TCP is rarely used, only for large answers).
+- C3 performance: hundreds of queries/s from the cache, which leaves plenty of headroom for a home network (dozens of devices).
+
+---
+
+## 8. Testing
+
+**All tests without a board, in one command:**
 
 ```bash
-tools/run_tests.sh             # C-тести ядра й логіки (ASan/UBSan), контракт API, порядок старту, тести веб-інтерфейсу, збірки C3 і S3
-tools/run_tests.sh --quick     # те саме без збірок прошивки
-tools/run_tests.sh --coverage  # + звіт покриття host/build/coverage.txt
-EH_HOSTS=/шлях/до/hosts tools/run_tests.sh   # + тест на реальному списку StevenBlack
+tools/run_tests.sh             # C tests of the core and logic (ASan/UBSan), API contract, start-up order, web UI tests, C3 and S3 builds
+tools/run_tests.sh --quick     # the same without the firmware builds
+tools/run_tests.sh --coverage  # + coverage report in host/build/coverage.txt
+EH_HOSTS=/path/to/hosts tools/run_tests.sh   # + a test with the real StevenBlack list
 ```
 
-Потрібні ESP-IDF (`~/esp/esp-idf-v5.5.7` або `IDF_PATH`), clang/make і Node.js ≥ 20 (для тестів UI один раз виконується `npm install` у `web/`).
-Веб-інтерфейс без плати: `node web/test/mock_device.mjs 8080` → http://127.0.0.1:8080 (пароль `adminpass`).
+Requires ESP-IDF (`~/esp/esp-idf-v5.5.7` or `IDF_PATH`), clang/make and Node.js ≥ 20 (for the UI tests, `npm install` is run once in `web/`).
+The web interface without a board: `node web/test/mock_device.mjs 8080` → http://127.0.0.1:8080 (password `adminpass`).
 
-**Ядро на ПК вручну:**
+**The core on a PC, manually:**
 
 ```bash
-make -C host test HOSTS=/шлях/до/hosts     # юніт- та інтеграційні тести + реальний список StevenBlack + fuzz 200k
+make -C host test HOSTS=/path/to/hosts     # unit and integration tests + the real StevenBlack list + 200k fuzz
 make -C host server
-./host/build/eh_server 5354 hosts 60       # DNS на 127.0.0.1:5354
+./host/build/eh_server 5354 hosts 60       # DNS on 127.0.0.1:5354
 dig @127.0.0.1 -p 5354 doubleclick.net
 ```
 
-**На пристрої:**
+**On the device:**
 
 ```bash
-tools/run_tests.sh --device 192.168.1.50 --password 'пароль-адміна'   # автоматична перевірка DNS + API
-# або лише сам скрипт (тільки стандартна бібліотека Python):
-python3 tools/device_test.py 192.168.1.50 --password 'пароль-адміна' --burst 100
+tools/run_tests.sh --device 192.168.1.50 --password 'admin-password'   # automatic DNS + API check
+# or just the script itself (Python standard library only):
+python3 tools/device_test.py 192.168.1.50 --password 'admin-password' --burst 100
 ```
 
-Скрипт лише на кілька секунд додає правило `eh-devtest-*.example` і потім видаляє його; інших змін на пристрої не робить.
+The script only adds an `eh-devtest-*.example` rule for a few seconds and then removes it; it makes no other changes on the device.
 
-Вручну через dig:
+Manually with dig:
 
 ```bash
 IP=192.168.1.50
-dig @$IP example.com                   # пересилання
+dig @$IP example.com                   # forwarding
 dig @$IP doubleclick.net               # 0.0.0.0, TTL 2, EDE 15
 dig @$IP doubleclick.net AAAA          # ::
-dig @$IP esphole.lan                   # IP пристрою
+dig @$IP esphole.lan                   # device IP
 dig @$IP use-application-dns.net       # NXDOMAIN
 dig @$IP example.com +tcp              # TCP
-dig @$IP txt google.com +bufsize=512   # обрізання → повтор по TCP
-for i in $(seq 200); do dig @$IP +short +tries=1 +time=2 site$i.example.com & done; wait   # навантаження
+dig @$IP txt google.com +bufsize=512   # truncation → retry over TCP
+for i in $(seq 200); do dig @$IP +short +tries=1 +time=2 site$i.example.com & done; wait   # load
 ```

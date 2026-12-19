@@ -32,6 +32,15 @@ menu "EspHole resource limits"
         range 16 4096
         default 256
 
+    config EH_RULES_TEXT_KB
+        int "Max total size of the user rules (KB of text, both lists)"
+        range 2 24
+        default 24 if IDF_TARGET_ESP32S3
+        default 12
+        help
+            Kept in RAM while the blocklist is rebuilt, and stored twice in the
+            64 KB "rules" NVS partition during a save (hence at most 24 KB).
+
     config EH_MAX_SOURCES
         int "Max blocklist sources"
         range 1 8

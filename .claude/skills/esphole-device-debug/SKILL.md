@@ -37,7 +37,7 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
 - **List update fails**:
   - `clock not synchronised` → NTP not reachable; TLS needs time.
   - `connect/TLS failed: ESP_ERR_...` → heap too low (check `heap.largest` > ~40 KB) or DNS resolution failing (the device resolves list hosts via its own upstreams).
-  - `not enough free RAM …` → look at the `updater: after TLS handshake` line (free, largest block, arena; needs ≥ 22 KB arena) and `lowest free heap during download`. `alloc(16749 bytes) failed` = no room for a TLS record.
+  - `not enough free RAM …` → look at the `updater: after TLS handshake` line (free, largest block, arena; needs ≥ 22 KB arena, i.e. ≥ 60 KB free; `not enough RAM: N KB short` gives the gap and the RAM used by user rules) and `lowest free heap during download`. `alloc(16749 bytes) failed` = no room for a TLS record.
   - `too many runs` → list too large for the arena/slot; use S3.
   - Opening the serial port resets the C3 (`rst:0x15 USB_UART_CHIP_RESET`): keep one connection open for a whole measurement.
   - `database capacity exceeded` → lists too big for the slot (C3 ≈ 105k domains).
@@ -45,6 +45,7 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
   The previous database always stays active on failure.
 - **`updater: N database writes in a row were interrupted by a reset or power loss`**: automatic writes are held back 15 min .. 4 h (NVS `dbtries`, cleared by the next write that ends cleanly; a manual update ignores the hold). Find out why the board resets during updates: reset reason in the banner, power supply (no QC/multi-port chargers that power-cycle their outputs), coredump.
 - **DNS not answering**: `status` → is DNS running, `pending` count, upstream `DOWN`? `local_only` + client outside private ranges → REFUSED. Rate limit (default 1000/60 s per client) → REFUSED in log.
+- **Rule refused with `no space: all allow and deny rules together …`**: limit `EH_RULES_TEXT_KB` (C3 12 KB); delete rules or use wildcards. `rules not saved (…), back to the stored ones` in the log = NVS write failed, the change was undone.
 - **Some ads not blocked**: client uses DoH/DoT/VPN or a secondary public DNS from DHCP; `check <domain>` shows the decision and reason; CNAME inspection may be disabled.
 - **Web UI unreachable**: only LAN/private clients are served (403 otherwise); after 5 wrong passwords login is locked for 30 s…15 min; forgotten password → console `passwd`.
 

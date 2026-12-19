@@ -275,50 +275,72 @@ esp_err_t config_rules_load(void)
 {
     nvs_handle_t h;
     esp_err_t r = nvs_open_from_partition(RULES_PART, "rules", NVS_READONLY, &h);
+    if (r == ESP_ERR_NVS_NOT_FOUND) { /* nothing saved yet */
+        rules_clear(RULES_ALLOW);
+        rules_clear(RULES_DENY);
+        return ESP_OK;
+    }
     if (r != ESP_OK) {
         return r;
     }
     const char *keys[2] = {"allow", "deny"};
     for (int i = 0; i < 2; i++) {
         size_t len = 0;
-        if (nvs_get_blob(h, keys[i], NULL, &len) != ESP_OK || len == 0) {
+        esp_err_t e = nvs_get_blob(h, keys[i], NULL, &len);
+        if (e == ESP_ERR_NVS_NOT_FOUND || (e == ESP_OK && len == 0)) {
+            rules_clear((rules_list_t)i);
             continue;
         }
-        char *buf = malloc(len);
-        if (buf && nvs_get_blob(h, keys[i], buf, &len) == ESP_OK) {
+        char *buf = e == ESP_OK ? malloc(len) : NULL;
+        if (e == ESP_OK) {
+            e = buf ? nvs_get_blob(h, keys[i], buf, &len) : ESP_ERR_NO_MEM;
+        }
+        if (e == ESP_OK) {
             uint32_t bad = 0;
-            int n = rules_set_text((rules_list_t)i, buf, len, &bad);
-            ESP_LOGI(TAG, "%s rules: %d loaded, %u rejected", keys[i], n, (unsigned)bad);
+            int n = rules_load_text((rules_list_t)i, buf, len, &bad);
+            if (n >= 0) {
+                ESP_LOGI(TAG, "%s rules: %d loaded, %u rejected", keys[i], n, (unsigned)bad);
+            } else {
+                e = ESP_ERR_NO_MEM;
+            }
         }
         free(buf);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "%s rules not loaded: %s", keys[i], esp_err_to_name(e));
+            r = e;
+        }
     }
     nvs_close(h);
-    return ESP_OK;
+    return r;
 }
 
 esp_err_t config_rules_save(void)
 {
     nvs_handle_t h;
     esp_err_t r = nvs_open_from_partition(RULES_PART, "rules", NVS_READWRITE, &h);
-    if (r != ESP_OK) {
-        return r;
-    }
-    const char *keys[2] = {"allow", "deny"};
-    for (int i = 0; i < 2 && r == ESP_OK; i++) {
-        size_t need = rules_export((rules_list_t)i, NULL, 0) + 1;
-        char *buf = malloc(need);
-        if (!buf) {
-            r = ESP_ERR_NO_MEM;
-            break;
-        }
-        size_t n = rules_export((rules_list_t)i, buf, need);
-        r = nvs_set_blob(h, keys[i], buf, n);
-        free(buf);
-    }
     if (r == ESP_OK) {
-        r = nvs_commit(h);
+        const char *keys[2] = {"allow", "deny"};
+        for (int i = 0; i < 2 && r == ESP_OK; i++) {
+            size_t need = rules_export((rules_list_t)i, NULL, 0) + 1;
+            char *buf = malloc(need);
+            if (!buf) {
+                r = ESP_ERR_NO_MEM;
+                break;
+            }
+            size_t n = rules_export((rules_list_t)i, buf, need);
+            r = nvs_set_blob(h, keys[i], buf, n);
+            free(buf);
+        }
+        if (r == ESP_OK) {
+            r = nvs_commit(h);
+        }
+        nvs_close(h);
     }
-    nvs_close(h);
+    if (r != ESP_OK) {
+        /* Filter by what is stored, not by rules that vanish at the next boot. */
+        ESP_LOGE(TAG, "rules not saved (%s), back to the stored ones", esp_err_to_name(r));
+        config_rules_load();
+    }
     return r;
 }
 

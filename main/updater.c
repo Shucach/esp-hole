@@ -20,6 +20,7 @@
 #include "gravity.h"
 #include "mbedtls/sha256.h"
 #include "plat.h"
+#include "rules.h"
 #include "sdkconfig.h"
 #include "time_sync.h"
 #include "upd_policy.h"
@@ -225,11 +226,12 @@ static int source_changed(const cfg_source_t *src, cfg_srcmeta_t *m, char *err, 
  * Allocate the sort arena once the TLS handshake peak is over.  A block for
  * one TLS record is held meanwhile, so that mbedTLS finds it later.
  */
-static int attach_arena(bldb_builder_t *b)
+static bool attach_arena(bldb_builder_t *b, char *err, size_t errlen)
 {
     void *record = malloc(UPD_TLS_RECORD);
     if (!record) {
-        return BLDB_ERR_NOMEM;
+        upd_no_ram_msg(err, errlen, 0, heap_caps_get_free_size(MALLOC_CAP_8BIT), rules_mem());
+        return false;
     }
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     size_t freeb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -239,7 +241,12 @@ static int attach_arena(bldb_builder_t *b)
     ESP_LOGI(TAG, "after TLS handshake: free %u + %u record, largest block %u, lowest %u -> sort arena %u",
              (unsigned)freeb, (unsigned)UPD_TLS_RECORD, (unsigned)largest,
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), (unsigned)a);
-    return r;
+    if (r == BLDB_ERR_NOMEM) {
+        upd_no_ram_msg(err, errlen, largest, freeb, rules_mem());
+    } else if (r) {
+        snprintf(err, errlen, "%s", bldb_strerror(r));
+    }
+    return r == 0;
 }
 
 static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, bldb_builder_t *b, char *err,
@@ -277,10 +284,7 @@ static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, b
     st_unlock();
     /* Only now: the handshake peak is over, so the arena and the handshake
      * never need RAM at the same time. */
-    int ar = attach_arena(b);
-    if (ar) {
-        snprintf(err, errlen, "%s",
-                 ar == BLDB_ERR_NOMEM ? "not enough free RAM to build the database" : bldb_strerror(ar));
+    if (!attach_arena(b, err, errlen)) {
         goto out;
     }
     mbedtls_sha256_init(sha);

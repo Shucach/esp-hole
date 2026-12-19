@@ -146,6 +146,108 @@ void test_rules(void)
     rules_clear(RULES_ALLOW);
 }
 
+/* Rule i as a name of n characters. */
+static size_t long_rule(char *out, int i, size_t n)
+{
+    size_t o = (size_t)snprintf(out, 16, "r%04d", i);
+    while (o < n) {
+        out[o] = o % 50 == 49 && o + 1 < n ? '.' : 'x';
+        o++;
+    }
+    out[o] = 0;
+    return o;
+}
+
+/* Packed storage against a simple model, and the limit on the total size. */
+void test_rules_storage(void)
+{
+    rules_init();
+    rules_clear(RULES_ALLOW);
+    rules_clear(RULES_DENY);
+    CHECK_EQ_INT(rules_mem(), 0);
+    enum { N = 200 };
+    static bool in[N];
+    char r[300], key[DOMAIN_KEY_BUF];
+    uint32_t seed = 7;
+    for (int step = 0; step < 4000; step++) {
+        seed = seed * 1103515245u + 12345u;
+        int i = (int)(seed >> 16) % N;
+        /* different lengths, every third one a wildcard */
+        int n = snprintf(r, sizeof(r), "%sh%d.%.*s.test", i % 3 ? "" : "*.", i, 1 + i % 20, "abcdefghijklmnopqrstuvw");
+        if (seed & 0x8000) {
+            CHECK_EQ_INT(rules_add(RULES_DENY, r, (size_t)n), in[i] ? RULES_PRESENT : RULES_ADDED);
+            in[i] = true;
+        } else {
+            CHECK_EQ_INT(rules_remove(RULES_DENY, r, (size_t)n), in[i] ? 0 : -1);
+            in[i] = false;
+        }
+    }
+    size_t cnt = 0;
+    for (int i = 0; i < N; i++) {
+        snprintf(r, sizeof(r), "h%d.%.*s.test", i, 1 + i % 20, "abcdefghijklmnopqrstuvw");
+        CHECK_EQ_INT(VERDICT(r), in[i] ? RULE_DENY : RULE_NONE);
+        cnt += in[i];
+    }
+    CHECK_EQ_INT(rules_count(RULES_DENY), cnt);
+    for (int i = 0; i < N; i++) {
+        int n = snprintf(r, sizeof(r), "%sh%d.%.*s.test", i % 3 ? "" : "*.", i, 1 + i % 20, "abcdefghijklmnopqrstuvw");
+        rules_remove(RULES_DENY, r, (size_t)n);
+    }
+    CHECK_EQ_INT(rules_count(RULES_DENY), 0);
+    CHECK_EQ_INT(rules_export(RULES_DENY, NULL, 0), 0);
+
+    /* total size: refused with its own code before flash would overflow */
+    int added = 0, res = 0;
+    for (int i = 0; i < EH_RULES_MAX && res == 0; i++) {
+        size_t n = long_rule(r, i, 240);
+        res = rules_add(i & 1 ? RULES_DENY : RULES_ALLOW, r, n);
+        added += res == 0;
+    }
+    CHECK_EQ_INT(res, RULES_ERR_SPACE);
+    CHECK_EQ_INT(added, EH_RULES_TEXT_MAX / 241);
+    CHECK(strstr(rules_result_str(res), "limited to 12 KB") != NULL);
+    size_t text = rules_export(RULES_ALLOW, NULL, 0) + rules_export(RULES_DENY, NULL, 0);
+    CHECK(text <= EH_RULES_TEXT_MAX);
+    CHECK(rules_mem() <= EH_RULES_TEXT_MAX + 2 * (256 + EH_RULES_MAX * 2));
+    /* a rule that still fits is accepted, a known one is not an error */
+    CHECK_EQ_INT(rules_add(RULES_DENY, "a.b", 3), RULES_ADDED);
+    size_t n0 = long_rule(r, 0, 240);
+    CHECK_EQ_INT(rules_add(RULES_ALLOW, r, n0), RULES_PRESENT);
+
+    /* bulk replacement: too much is refused and the old list stays */
+    char *big = malloc(EH_RULES_TEXT_MAX * 2);
+    size_t o = 0;
+    for (int i = 0; o + 241 < EH_RULES_TEXT_MAX; i++) {
+        o += long_rule(big + o, i, 240);
+        big[o++] = '\n';
+    }
+    size_t before = rules_count(RULES_DENY);
+    uint32_t v = rules_version();
+    CHECK_EQ_INT(rules_set_text(RULES_DENY, big, o, NULL), RULES_ERR_SPACE); /* the allow rules count too */
+    CHECK_EQ_INT(rules_count(RULES_DENY), before);
+    CHECK_EQ_INT(rules_version(), v);
+    CHECK_EQ_INT(VERDICT("a.b"), RULE_DENY);
+    rules_clear(RULES_ALLOW);
+    CHECK_EQ_INT(rules_set_text(RULES_DENY, big, o, NULL), (int)(o / 241));
+    /* stored rules are loaded even if the limit was higher when they were saved */
+    while (o < EH_RULES_TEXT_MAX + 1000) {
+        o += long_rule(big + o, 1000 + (int)o, 240);
+        big[o++] = '\n';
+    }
+    CHECK_EQ_INT(rules_set_text(RULES_DENY, big, o, NULL), RULES_ERR_SPACE);
+    CHECK_EQ_INT(rules_load_text(RULES_DENY, big, o, NULL), (int)(o / 241));
+    CHECK_EQ_INT(rules_add(RULES_ALLOW, "c.d", 3), RULES_ERR_SPACE);
+    CHECK_EQ_INT(rules_remove(RULES_DENY, big, 240), 0);
+    free(big);
+    CHECK_EQ_STR(rules_result_str(RULES_ADDED), "added");
+    CHECK_EQ_STR(rules_result_str(RULES_PRESENT), "already present");
+    CHECK_EQ_STR(rules_result_str(RULES_ERR_INVALID), "invalid domain");
+    CHECK_EQ_STR(rules_result_str(RULES_ERR_FULL), "list is full (256 rules)");
+    CHECK_EQ_STR(rules_result_str(RULES_ERR_NOMEM), "out of memory");
+    rules_clear(RULES_DENY);
+    CHECK_EQ_INT(rules_mem(), 0);
+}
+
 typedef struct {
     volatile int stop;
     uint32_t hits;

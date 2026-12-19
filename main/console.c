@@ -208,12 +208,13 @@ static int cmd_rule(int argc, char **argv)
         return 1;
     }
     rules_list_t l = strcmp(argv[0], "allow") == 0 ? RULES_ALLOW : RULES_DENY;
-    int r = strcmp(argv[1], "add") == 0 ? rules_add(l, argv[2], strlen(argv[2]))
-                                        : rules_remove(l, argv[2], strlen(argv[2]));
-    if (r >= 0) {
-        config_rules_save();
+    bool add = strcmp(argv[1], "add") == 0;
+    int r = add ? rules_add(l, argv[2], strlen(argv[2])) : rules_remove(l, argv[2], strlen(argv[2]));
+    if (r >= 0 && config_rules_save() != ESP_OK) {
+        printf("could not save rules to flash, change undone\n");
+        return 1;
     }
-    printf("%s\n", r == 0 ? "ok" : r == 1 ? "already present" : r == -2 ? "list full" : "invalid / not found");
+    printf("%s\n", add ? rules_result_str(r) : r == 0 ? "removed" : "invalid / not found");
     return r < 0;
 }
 

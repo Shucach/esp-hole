@@ -28,8 +28,16 @@ static const char *TAG = "dns";
 #define DOWN_AFTER_FAILS 3
 #define DOWN_FOR_MS 30000
 #define TCP_RESP_CAP 4096
-#define TCP_IO_TIMEOUT_S 5
-#define TCP_MAX_QUERIES 16
+#define TCP_CLIENTS 3          /* parallel connections */
+#define TCP_MAX_QUERIES 16     /* per connection */
+/* No wait of the TCP task is open-ended: every transfer has a deadline for the
+ * whole of it (not per recv, a client may trickle bytes), and the watchdog is
+ * fed meanwhile (tcp_wait). */
+#define TCP_QUERY_MS 5000      /* a client delivers its next complete query */
+#define TCP_FORWARD_MS 6000    /* all upstream attempts of one query */
+#define TCP_SEND_MS 2000       /* a client takes its answer */
+#define TCP_EVICT_MS 500       /* all slots busy: a waiting client replaces an idle one */
+#define TCP_WAIT_SLICE_MS 500
 #define ROTATE_AFTER 512
 
 #define PF_WHITELISTED 0x01
@@ -1018,11 +1026,48 @@ static void udp_task(void *arg)
 
 /* ---- TCP ------------------------------------------------------------- */
 
-static bool io_full(int fd, void *buf, size_t len, bool rd)
+/* Wait until fd is readable / writable (or failed); false at the deadline. */
+static bool tcp_wait(int fd, bool wr, int64_t deadline)
+{
+    for (;;) {
+        plat_wdt_feed();
+        int64_t left = deadline - plat_ms();
+        if (left <= 0) {
+            return false;
+        }
+        if (left > TCP_WAIT_SLICE_MS) {
+            left = TCP_WAIT_SLICE_MS;
+        }
+        fd_set f;
+        FD_ZERO(&f);
+        FD_SET(fd, &f);
+        struct timeval tv = {0, (int)left * 1000};
+        int n = select(fd + 1, wr ? NULL : &f, wr ? &f : NULL, NULL, &tv);
+        if (n > 0) {
+            return true;
+        }
+        if (n < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+}
+
+static bool would_block(void)
+{
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+static bool io_full(int fd, void *buf, size_t len, bool rd, int64_t deadline)
 {
     uint8_t *p = buf;
     while (len) {
-        ssize_t n = rd ? recv(fd, p, len, 0) : send(fd, p, len, 0);
+        if (!tcp_wait(fd, !rd, deadline)) {
+            return false;
+        }
+        ssize_t n = rd ? recv(fd, p, len, MSG_DONTWAIT) : send(fd, p, len, MSG_DONTWAIT);
+        if (n < 0 && would_block()) {
+            continue;
+        }
         if (n <= 0) {
             return false;
         }
@@ -1032,64 +1077,68 @@ static bool io_full(int fd, void *buf, size_t len, bool rd)
     return true;
 }
 
-static void set_timeouts(int fd, int sec)
-{
-    struct timeval tv = {sec, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-static bool send_frame(int fd, const uint8_t *buf, size_t len)
+static bool send_frame(int fd, const uint8_t *buf, size_t len, int64_t deadline)
 {
     uint8_t l[2];
     dns_wr16(l, (uint16_t)len);
-    return io_full(fd, l, 2, false) && io_full(fd, (void *)buf, len, false);
+    return io_full(fd, l, 2, false, deadline) && io_full(fd, (void *)buf, len, false, deadline);
 }
 
-static int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms)
+/* lwIP's close() waits up to 20 s for memory for the FIN, longer than the
+ * watchdog allows, unless the socket has a send timeout. */
+static void bound_close(int fd)
+{
+    struct timeval tv = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int tcp_connect(uint32_t ip, uint16_t port, int64_t deadline)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
         return -1;
     }
-    int fl = fcntl(s, F_GETFL, 0);
-    fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    bound_close(s);
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_port = htons(port ? port : 53);
     a.sin_addr.s_addr = ip;
-    int r = connect(s, (struct sockaddr *)&a, sizeof(a));
-    if (r != 0 && errno != EINPROGRESS) {
-        close(s);
-        return -1;
-    }
-    if (r != 0) {
-        fd_set wf;
-        FD_ZERO(&wf);
-        FD_SET(s, &wf);
-        struct timeval tv = {(long)(timeout_ms / 1000), (int)(timeout_ms % 1000) * 1000};
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
         int err = 0;
         socklen_t el = sizeof(err);
-        if (select(s + 1, NULL, &wf, NULL, &tv) != 1 || getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) != 0 ||
-            err != 0) {
+        if (errno != EINPROGRESS || !tcp_wait(s, true, deadline) ||
+            getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) {
             close(s);
             return -1;
         }
     }
-    fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
-    set_timeouts(s, 3);
     return s;
 }
 
+/* Results of tcp_forward besides a length. */
+#define TCP_RELAYED SIZE_MAX      /* too big to inspect, already sent to the client */
+#define TCP_BROKEN (SIZE_MAX - 1) /* the same, but cut off: the connection is unusable */
+
 /*
- * Forward over TCP.  Returns response length in resp, 0 on failure, or
- * SIZE_MAX if the response was too big and has been relayed to `client`.
+ * Forward over TCP.  Returns response length in resp, 0 on failure, or one of
+ * the codes above.  All attempts together take at most TCP_FORWARD_MS; every
+ * upstream gets an equal share of what is left, so that dead ones leave time
+ * for the others.
  */
 static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_t qlen, uint8_t *resp, size_t cap,
                           int client)
 {
     uint8_t tried = 0;
-    for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    int64_t end = plat_ms() + TCP_FORWARD_MS;
+    int left = 0;
+    for (int i = 0; i < EH_DNS_MAX_UPSTREAMS; i++) {
+        left += up_usable(c, i);
+    }
+    if (left > MAX_ATTEMPTS) {
+        left = MAX_ATTEMPTS;
+    }
+    for (; left > 0; left--) {
         int idx = pick_upstream(c, tried);
         if (idx < 0 || (tried & (1u << idx))) {
             break;
@@ -1097,16 +1146,18 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
         tried |= (uint8_t)(1u << idx);
         up_event(idx, 0, 0);
         int64_t t0 = plat_ms();
-        int s = tcp_connect(c->upstream[idx].ip, c->upstream[idx].port, c->upstream_timeout_ms * 2);
+        int64_t dl = t0 + (end - t0) / left;
+        int64_t conn_dl = t0 + (int64_t)c->upstream_timeout_ms * 2;
+        int s = tcp_connect(c->upstream[idx].ip, c->upstream[idx].port, conn_dl < dl ? conn_dl : dl);
         if (s < 0) {
             up_event(idx, 2, 0);
             continue;
         }
         uint8_t l[2];
-        bool ok = send_frame(s, query, qlen) && io_full(s, l, 2, true);
+        bool ok = send_frame(s, query, qlen, dl) && io_full(s, l, 2, true, dl);
         size_t rlen = ok ? dns_rd16(l) : 0;
         if (ok && rlen >= DNS_HDR_LEN && rlen <= cap) {
-            ok = io_full(s, resp, rlen, true);
+            ok = io_full(s, resp, rlen, true, dl);
             close(s);
             if (ok) { /* question is verified by the caller */
                 up_event(idx, 1, elapsed_ms(t0));
@@ -1115,16 +1166,16 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
         } else if (ok && rlen > cap) {
             /* Too big to inspect: relay as is. */
             uint8_t chunk[256];
-            bool rel = io_full(client, l, 2, false);
-            size_t left = rlen;
-            while (rel && left) {
-                size_t n = left < sizeof(chunk) ? left : sizeof(chunk);
-                rel = io_full(s, chunk, n, true) && io_full(client, chunk, n, false);
-                left -= n;
+            bool rel = io_full(client, l, 2, false, end);
+            size_t todo = rlen;
+            while (rel && todo) {
+                size_t n = todo < sizeof(chunk) ? todo : sizeof(chunk);
+                rel = io_full(s, chunk, n, true, end) && io_full(client, chunk, n, false, end);
+                todo -= n;
             }
             close(s);
             up_event(idx, 1, elapsed_ms(t0));
-            return rel ? SIZE_MAX : 0;
+            return rel ? TCP_RELAYED : TCP_BROKEN;
         } else {
             close(s);
         }
@@ -1133,75 +1184,120 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
     return 0;
 }
 
-static void tcp_conn(int fd, uint32_t cip)
+/* Answer one query.  Returns false if the connection has to be closed. */
+static bool tcp_serve(const dns_engine_cfg_t *cfg, int fd, uint32_t cip, const uint8_t *qbuf, size_t qlen)
 {
-    uint8_t *qbuf = malloc(EH_DNS_MAX_QUERY);
+    const size_t out_cap = EH_DNS_MAX_QUERY + 256;
     uint8_t *resp = malloc(TCP_RESP_CAP);
-    uint8_t *out = malloc(EH_DNS_MAX_QUERY + 256);
-    if (!qbuf || !resp || !out) {
+    uint8_t *out = malloc(out_cap);
+    bool keep = false;
+    if (!resp || !out) {
         goto done;
     }
-    set_timeouts(fd, TCP_IO_TIMEOUT_S);
-    dns_engine_cfg_t cfg;
-    uint32_t ver = 0;
-    for (int n = 0; n < TCP_MAX_QUERIES; n++) {
-        cfg_snapshot(&cfg, &ver);
-        plat_wdt_feed();
-        uint8_t l[2];
-        if (!io_full(fd, l, 2, true)) {
-            break;
-        }
-        size_t qlen = dns_rd16(l);
-        if (qlen < DNS_HDR_LEN || qlen > EH_DNS_MAX_QUERY || !io_full(fd, qbuf, qlen, true)) {
-            break;
-        }
-        qlog_count_event(3);
-        int64_t t0 = plat_ms();
-        dns_query_t q;
-        size_t olen;
-        qstatus_t st;
-        uint8_t pflags;
-        act_t act = evaluate(&cfg, qbuf, qlen, cip, &q, out, EH_DNS_MAX_QUERY + 256, &olen, &st, &pflags);
-        if (act == ACT_DROP) {
-            break;
-        }
-        if (act == ACT_REPLY) {
-            qlog_add(cip, q.name, q.qtype, st, elapsed_ms(t0));
-            if (!send_frame(fd, out, olen)) {
-                break;
-            }
-            continue;
-        }
-        size_t rlen = tcp_forward(&cfg, qbuf, qlen, resp, TCP_RESP_CAP, fd);
-        if (rlen == SIZE_MAX) {
+    qlog_count_event(3);
+    int64_t t0 = plat_ms();
+    dns_query_t q;
+    size_t olen;
+    qstatus_t st;
+    uint8_t pflags;
+    const uint8_t *r = out;
+    act_t act = evaluate(cfg, qbuf, qlen, cip, &q, out, out_cap, &olen, &st, &pflags);
+    if (act == ACT_DROP) {
+        goto done;
+    }
+    if (act != ACT_REPLY) {
+        size_t rlen = tcp_forward(cfg, qbuf, qlen, resp, TCP_RESP_CAP, fd);
+        if (rlen == TCP_RELAYED || rlen == TCP_BROKEN) {
             qlog_add(cip, q.name, q.qtype, QS_FORWARDED, elapsed_ms(t0));
-            continue;
+            keep = rlen == TCP_RELAYED;
+            goto done;
         }
-        const uint8_t *r;
         if (rlen && dns_same_question(resp, rlen, qbuf, qlen, q.q_end)) {
-            r = process_answer(&cfg, qbuf, &q, resp, rlen, out, EH_DNS_MAX_QUERY + 256, pflags, &st, &olen);
+            r = process_answer(cfg, qbuf, &q, resp, rlen, out, out_cap, pflags, &st, &olen);
         } else {
             uint8_t ef = 0;
-            olen = (cfg.serve_stale && cfg.cache_enabled) ? cache_get(qbuf, &q, out, EH_DNS_MAX_QUERY + 256, true, &ef)
-                                                          : 0;
+            olen = (cfg->serve_stale && cfg->cache_enabled) ? cache_get(qbuf, &q, out, out_cap, true, &ef) : 0;
             st = olen ? QS_STALE : QS_SERVFAIL;
             if (!olen) {
-                olen = reply_simple(&cfg, qbuf, &q, out, EH_DNS_MAX_QUERY + 256, DNS_RCODE_SERVFAIL, false);
+                olen = reply_simple(cfg, qbuf, &q, out, out_cap, DNS_RCODE_SERVFAIL, false);
             }
-            r = out;
-        }
-        qlog_add(cip, q.name, q.qtype, st, elapsed_ms(t0));
-        if (!send_frame(fd, r, olen)) {
-            break;
         }
     }
+    qlog_add(cip, q.name, q.qtype, st, elapsed_ms(t0));
+    keep = send_frame(fd, r, olen, plat_ms() + TCP_SEND_MS);
 done:
-    free(qbuf);
     free(resp);
     free(out);
-    close(fd);
+    return keep;
 }
 
+typedef struct {
+    int fd;
+    uint32_t ip;
+    int64_t since; /* accepted, or last query answered */
+    uint16_t got;  /* bytes in buf */
+    uint8_t queries;
+    uint8_t buf[2 + EH_DNS_MAX_QUERY]; /* length prefix + query */
+} tcp_client_t;
+
+static tcp_client_t *tcp_client_new(int fd, uint32_t ip)
+{
+    tcp_client_t *t = malloc(sizeof(*t));
+    if (!t) {
+        close(fd);
+        return NULL;
+    }
+    t->fd = fd;
+    t->ip = ip;
+    t->since = plat_ms();
+    t->got = 0;
+    t->queries = 0;
+    return t;
+}
+
+static void tcp_client_drop(tcp_client_t **t)
+{
+    close((*t)->fd);
+    free(*t);
+    *t = NULL;
+}
+
+/* Take what has arrived, without waiting; answer the query once it is complete
+ * (one per call, so that the clients take turns).  False: close. */
+static bool tcp_client_read(const dns_engine_cfg_t *cfg, tcp_client_t *t)
+{
+    for (;;) {
+        size_t want = 2;
+        if (t->got >= 2) {
+            size_t qlen = dns_rd16(t->buf);
+            if (qlen < DNS_HDR_LEN || qlen > EH_DNS_MAX_QUERY) {
+                return false;
+            }
+            want += qlen;
+            if (t->got == want) {
+                if (!tcp_serve(cfg, t->fd, t->ip, t->buf + 2, qlen) || ++t->queries >= TCP_MAX_QUERIES) {
+                    return false;
+                }
+                t->got = 0;
+                t->since = plat_ms();
+                return true;
+            }
+        }
+        ssize_t n = recv(t->fd, t->buf + t->got, want - t->got, MSG_DONTWAIT);
+        if (n < 0 && would_block()) {
+            return true;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        t->got = (uint16_t)(t->got + n);
+    }
+}
+
+/*
+ * A few connections are read in parallel, so that a slow or silent client does
+ * not keep the others out; the queries are answered one after another.
+ */
 static void tcp_task(void *arg)
 {
     (void)arg;
@@ -1223,15 +1319,48 @@ static void tcp_task(void *arg)
     PLOGI(TAG, "TCP DNS listening on port %u", (unsigned)s_port);
     dns_engine_cfg_t cfg;
     uint32_t ver = 0;
+    tcp_client_t *cl[TCP_CLIENTS] = {0};
     plat_wdt_add_self();
     for (;;) {
         plat_wdt_feed();
         fd_set rf;
         FD_ZERO(&rf);
-        FD_SET(ls, &rf);
-        struct timeval tv = {1, 0};
-        if (select(ls + 1, &rf, NULL, NULL, &tv) <= 0) {
+        int maxfd = ls;
+        int slot = 0; /* for the next client: a free one, else the longest idle */
+        for (int i = 0; i < TCP_CLIENTS; i++) {
+            if (cl[i]) {
+                FD_SET(cl[i]->fd, &rf);
+                maxfd = cl[i]->fd > maxfd ? cl[i]->fd : maxfd;
+            }
+            if (cl[slot] && (!cl[i] || cl[i]->since < cl[slot]->since)) {
+                slot = i;
+            }
+        }
+        if (!cl[slot] || plat_ms() - cl[slot]->since >= TCP_EVICT_MS) {
+            FD_SET(ls, &rf); /* otherwise it waits in the backlog */
+        }
+        struct timeval tv = {0, 200 * 1000};
+        int n = select(maxfd + 1, &rf, NULL, NULL, &tv);
+        if (n < 0) {
+            plat_sleep_ms(50);
             continue;
+        }
+        /* Before anything is answered: that can take seconds, and the others
+         * must not be blamed for it. */
+        int64_t now = plat_ms();
+        cfg_snapshot(&cfg, &ver);
+        for (int i = 0; i < TCP_CLIENTS; i++) {
+            if (!cl[i]) {
+                continue;
+            }
+            int64_t since = cl[i]->since;
+            bool keep = n == 0 || !FD_ISSET(cl[i]->fd, &rf) || tcp_client_read(&cfg, cl[i]);
+            if (!keep || (cl[i]->since == since && now - since >= TCP_QUERY_MS)) {
+                tcp_client_drop(&cl[i]);
+            }
+        }
+        if (n == 0 || !FD_ISSET(ls, &rf) || (cl[slot] && now - cl[slot]->since < TCP_EVICT_MS)) {
+            continue; /* (the last: the client in this slot was answered just now) */
         }
         struct sockaddr_in from;
         socklen_t fl = sizeof(from);
@@ -1240,12 +1369,15 @@ static void tcp_task(void *arg)
             plat_sleep_ms(50);
             continue;
         }
-        cfg_snapshot(&cfg, &ver);
+        bound_close(fd);
         if (!cfg.tcp_enabled || (cfg.local_only && !dns_engine_is_local(from.sin_addr.s_addr))) {
             close(fd);
             continue;
         }
-        tcp_conn(fd, from.sin_addr.s_addr);
+        if (cl[slot]) {
+            tcp_client_drop(&cl[slot]);
+        }
+        cl[slot] = tcp_client_new(fd, from.sin_addr.s_addr);
     }
 }
 

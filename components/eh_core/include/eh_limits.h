@@ -15,6 +15,7 @@
 #define EH_CACHE_LARGE_SLOTS    CONFIG_EH_CACHE_LARGE_SLOTS
 #define EH_QLOG_ENTRIES         CONFIG_EH_QLOG_ENTRIES
 #define EH_RULES_MAX            CONFIG_EH_RULES_MAX
+#define EH_RULES_TEXT_KB        CONFIG_EH_RULES_TEXT_KB
 #define EH_MAX_SOURCES          CONFIG_EH_MAX_SOURCES
 #define EH_RATELIMIT_CLIENTS    CONFIG_EH_RATELIMIT_CLIENTS
 #else
@@ -24,9 +25,20 @@
 #define EH_CACHE_LARGE_SLOTS    16
 #define EH_QLOG_ENTRIES         200
 #define EH_RULES_MAX            256
+#define EH_RULES_TEXT_KB        12
 #define EH_MAX_SOURCES          4
 #define EH_RATELIMIT_CLIENTS    32
 #endif
+
+/* Both user lists together, as text.  Two constraints:
+ *  - RAM: the C3 must still be able to rebuild the blocklist (upd_policy.h);
+ *  - flash: NVS writes the new copy of a list before it deletes the old one, so
+ *    the 64 KB "rules" partition (15 usable pages of 4000 bytes) must hold
+ *    twice this size. */
+#define EH_RULES_TEXT_MAX       (EH_RULES_TEXT_KB * 1024u)
+
+#define EH_STR_(x)              #x
+#define EH_STR(x)               EH_STR_(x)
 
 /* Sizes of cache slot classes (bytes of stored DNS message). */
 #define EH_CACHE_SMALL_SIZE     128

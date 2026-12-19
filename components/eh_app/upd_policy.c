@@ -97,7 +97,29 @@ size_t upd_pick_arena(size_t want, size_t largest, size_t freeb)
     if (a > by_free) {
         a = by_free;
     }
+    if (a < UPD_MIN_ARENA && want >= UPD_MIN_ARENA && by_block >= UPD_MIN_ARENA &&
+        freeb >= UPD_MIN_ARENA + UPD_STREAM_RESERVE_MIN) {
+        a = UPD_MIN_ARENA;
+    }
     return a;
+}
+
+void upd_no_ram_msg(char *err, size_t errlen, size_t largest, size_t freeb, size_t rules_bytes)
+{
+    const size_t need_free = UPD_MIN_ARENA + UPD_STREAM_RESERVE_MIN, need_block = UPD_MIN_ARENA + 4096;
+    size_t miss = need_free > freeb ? need_free - freeb : 0;
+    if (need_block > largest && need_block - largest > miss) {
+        miss = need_block - largest;
+    }
+    unsigned kb = (unsigned)((miss + 1023) / 1024);
+    if (kb == 0) {
+        snprintf(err, errlen, "not enough free RAM to build the database");
+    } else if (rules_bytes >= 2048) {
+        snprintf(err, errlen, "not enough RAM: %u KB short, remove user rules (%u KB)", kb,
+                 (unsigned)(rules_bytes / 1024));
+    } else {
+        snprintf(err, errlen, "not enough RAM to build the database: %u KB short", kb);
+    }
 }
 
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid)

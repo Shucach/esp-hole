@@ -19,6 +19,7 @@
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1153,6 +1154,144 @@ static void t_tcp(void)
     CHECK(st.tcp_queries >= 9);
 }
 
+/* Does anything (an accept or a refusal) come back from this address? */
+static bool tcp_reacts(uint32_t ip, uint16_t port, int timeout_ms)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = ip;
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    bool r = connect(s, (struct sockaddr *)&a, sizeof(a)) == 0 || errno != EINPROGRESS;
+    if (!r) {
+        fd_set wf;
+        FD_ZERO(&wf);
+        FD_SET(s, &wf);
+        struct timeval tv = {0, timeout_ms * 1000};
+        r = select(s + 1, NULL, &wf, NULL, &tv) == 1;
+    }
+    close(s);
+    return r;
+}
+
+/* Connection closed by the engine within ms? */
+static bool closed_within(int s, int ms)
+{
+    uint8_t b;
+    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ssize_t n = recv(s, &b, 1, 0);
+    return n == 0 || (n < 0 && errno == ECONNRESET);
+}
+
+/* The TCP task must never wait longer than the task watchdog allows (15 s on
+ * the device), and one bad client must not keep the others out. */
+static void t_tcp_slow(void)
+{
+    uint8_t r[8192];
+    cfg_reset();
+    plat_host_wdt_reset();
+
+    /* a client that stalls inside the length prefix does not block others */
+    const uint8_t part[8] = {0, 40, 1, 2, 3, 4, 5, 6};
+    int bad[4];
+    bad[0] = tcp_open();
+    send(bad[0], part, 1, 0);
+    plat_sleep_ms(50);
+    int64_t t0 = plat_ms();
+    int s = tcp_open();
+    size_t n = tcp_ask(s, "esphole", DNS_T_A, r, sizeof(r));
+    CHECK_EQ_STR(a_of(r, n, NULL), "192.168.1.2");
+    CHECK(plat_ms() - t0 < 400);
+    close(s);
+
+    /* all slots taken by stalled clients: the oldest one has to go */
+    for (int i = 1; i < 4; i++) {
+        bad[i] = tcp_open();
+        send(bad[i], part, 5, 0);
+    }
+    t0 = plat_ms();
+    s = tcp_open();
+    n = tcp_ask(s, "esphole", DNS_T_A, r, sizeof(r));
+    CHECK_EQ_STR(a_of(r, n, NULL), "192.168.1.2");
+    CHECK(plat_ms() - t0 < 2500);
+    CHECK(closed_within(bad[0], 500));
+
+    /* trickling bytes does not extend the time for one query */
+    uint8_t b = 0;
+    for (int i = 0; i < 15; i++) {
+        send(bad[3], &b, 1, 0);
+        plat_sleep_ms(100);
+    }
+    plat_host_advance_ms(5000);
+    send(bad[3], &b, 1, 0);
+    CHECK(closed_within(bad[3], 1000));
+    CHECK(closed_within(s, 1000)); /* idle: the same limit */
+    close(s);
+    for (int i = 0; i < 4; i++) {
+        close(bad[i]);
+    }
+
+    /* 16 queries on one connection, in one burst (pipelined), then it is closed */
+    s = tcp_open();
+    uint8_t q[600], l[2];
+    for (int i = 0; i < 16; i++) {
+        size_t ql = mk_query(q + 2, (uint16_t)(500 + i), "esphole", DNS_T_A, false, 0);
+        dns_wr16(q, (uint16_t)ql);
+        send(s, q, ql + 2, 0);
+    }
+    int got = 0;
+    while (got < 16 && rd_full(s, l, 2) && rd_full(s, r, dns_rd16(l))) {
+        CHECK_EQ_INT(dns_rd16(r), 500 + got);
+        got++;
+    }
+    CHECK_EQ_INT(got, 16);
+    CHECK(closed_within(s, 1000));
+    close(s);
+
+    /* an upstream that accepts but never answers leaves time for the next one */
+    int dead = bind_lo(SOCK_STREAM, 0);
+    listen(dead, 16);
+    s_cfg.upstream[0].port = sock_port(dead);
+    s_cfg.upstream_timeout_ms = 4000;
+    cfg_push();
+    struct timeval tv = {30, 0};
+    s = tcp_open();
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    t0 = plat_ms();
+    n = tcp_ask(s, "tcp-silent.test", DNS_T_A, r, sizeof(r));
+    CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    CHECK(plat_ms() - t0 < 4000);
+
+    /* no upstream reachable, longest timeout: used to take 3 x 8 s without
+     * feeding the watchdog, i.e. a reboot.  macOS has no host 127.0.0.2, SYNs
+     * vanish there; elsewhere the silent listener is used instead. */
+    uint32_t hole = htonl(0x7F000002);
+    if (tcp_reacts(hole, sock_port(dead), 200)) {
+        hole = LO;
+    }
+    for (int i = 0; i < EH_DNS_MAX_UPSTREAMS; i++) {
+        s_cfg.upstream[i].ip = hole;
+        s_cfg.upstream[i].port = sock_port(dead);
+    }
+    cfg_push();
+    t0 = plat_ms();
+    n = tcp_ask(s, "tcp-alldead.test", DNS_T_A, r, sizeof(r));
+    CHECK(n >= 12);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    CHECK(plat_ms() - t0 < 7000);
+    close(s);
+    close(dead);
+    cfg_reset();
+    plat_sleep_ms(300); /* a hanging task reports its gap when it feeds again */
+    int64_t gap = plat_host_wdt_max_gap();
+    if (gap >= 1500) {
+        fprintf(stderr, "watchdog not fed for %lld ms\n", (long long)gap);
+    }
+    CHECK(gap < 1500);
+}
+
 void test_engine(void)
 {
     rules_init();
@@ -1184,4 +1323,5 @@ void test_engine(void)
     t_upstream_failures();
     t_malformed_and_limits();
     t_tcp();
+    t_tcp_slow();
 }

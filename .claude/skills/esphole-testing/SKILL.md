@@ -29,7 +29,7 @@ EH_HOSTS=$SCRATCH/dl/hosts tools/run_tests.sh      # + real StevenBlack list tes
 
 Needs `dangerouslyDisableSandbox: true` (the host tests bind fake DNS servers on 127.0.0.1, the builds need the IDF toolchain). Logs: `host/build/test-logs/*.log`; a failed step prints its log tail.
 
-Last known results (2026-12-18): host **4184 checks** with `EH_HOSTS`, 0 failures; API contract 13 endpoints / 171 members; web UI 12 tests; coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
+Last known results (2026-12-19): host **7089 checks** without the real list, 0 failures; API contract 13 endpoints / 171 members; web UI 14 tests; (2026-12-18) coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
 
 StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATCH/dl/hosts https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts`. Reference: 2.77 MB, 91,974 valid, 0 invalid, 6,834 ignored; runs ≈ 1.13 MB (45 runs, 64 KB arena); merged ≈ 820 KB.
 
@@ -44,9 +44,9 @@ StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATC
 | `eh_core/gravity.c` | `test_gravity.c` | A/B slots, build/abort/full/runs, reboot recovery, corruption fallback, concurrent readers, fault injection |
 | `eh_core/qlog.c` | `test_qlog.c` | ring, paging, filters, counters, tops, histogram (virtual clock) |
 | `eh_core/dns_engine.c` | `test_engine.c` | real UDP/TCP sockets against two scripted fake upstreams |
-| `components/eh_app/*` | `test_app.c` | settings defaults/validate/JSON round trip, jw, netutil, auth/lockout, updater policy, button/LED logic |
+| `components/eh_app/*` | `test_app.c` | settings defaults/validate/JSON round trip, jw, json_in (depth limit), netutil (incl. the receive budget), auth/lockout, updater policy, button/LED logic |
 | `main/web.c` JSON output | `web/test/api_contract.json` → `tools/check_api_contract.py` | static: every member the UI reads is written by the handler |
-| `main/app_main.c` start-up order | `tools/check_init_order.py` (lists `NET_INIT`, `NEEDS_NET`, `NEEDS_BEFORE`) | static: nothing opens sockets before `wifi_mgr_start()` (lwIP "Invalid mbox" boot loop found on the first flash); also that the gravity build lock is a `plat_gate` |
+| `main/app_main.c` start-up order | `tools/check_init_order.py` (lists `NET_INIT`, `NEEDS_NET`, `NEEDS_BEFORE`) | static: nothing opens sockets before `wifi_mgr_start()` (lwIP "Invalid mbox" boot loop found on the first flash); also that the gravity build lock is a `plat_gate`, and that no code calls `cJSON_Parse` directly |
 | `web/app.js`, `web/index.html` | `web/test/ui.test.mjs` + `mock_device.mjs` | real page in jsdom against the mock |
 | other `main/*.c` glue (Wi-Fi, NVS, httpd, TLS, console) | firmware build + `tools/device_test.py` + §6 | keep glue thin, move decisions to `eh_app` |
 
@@ -57,6 +57,7 @@ New host test file: add `test_x.c` to `TEST_SRCS` in `host/Makefile`, declare `v
 - `test.h`: `CHECK(cond)`, `CHECK_EQ_INT(a,b)`, `CHECK_EQ_STR(a,b)` — a failed check prints file:line and the run continues; the summary line is `N checks, M failures`. Built with `-fsanitize=address,undefined`: any sanitizer report is a failure.
 - `test_util.c/.h`: `mk_query`, `mk_cname_resp`, `dns_ancount`, `dns_rcode`, `dns_find_answer(r,len,type,rdata,cap,&ttl)`, `dns_find_ede`.
 - **Virtual clock** (`plat_host.h`): `plat_host_advance_ms(ms)` moves `plat_ms()`/uptime forward; `plat_host_set_epoch(e)` fixes `plat_epoch()` (-1 = real time). Use it for TTLs, idle timeouts, lockouts, histograms, rate-limit windows — never `sleep` for long.
+- **Watchdog gap** (`plat_host.h`): `plat_host_wdt_reset()` / `plat_host_wdt_max_gap()` measure the longest real time a watched task did not feed the watchdog; see `t_tcp_slow`.
 - **Flash emulation** (`slot_mem.c/.h`): RAM slot behaving like NOR (writing a non-erased byte is an error, starts filled with 0x5A). Fault injection: `slot_mem_faults(slot, write_budget, fail_erase, fail_map)` (`write_budget` = bytes until writes fail, -1 = off); `slot_mem_free`.
 - **Fake upstreams** (`test_engine.c`): two UDP+TCP servers on 127.0.0.1, behaviour chosen by the query name prefix: `drop-` (never answer), `drop1-` (only upstream 0 drops), `servfail-`, `servfail1-`, `nx-`, `ttl5-`, `cname-` (→ blocked target), `cnameok-`, `big-` (1100 B), `bigtcp-` (5000 B, TCP), `slow-` (300 ms), `spoof-` (answer from wrong id first), `wrongq-` (answer for another question), `bad-` (malformed), `hugeudp-` (oversized UDP). Add a prefix in `fake_answer()` for new upstream behaviour. Helpers: `ask`, `ask_ex`, `tcp_ask`, `a_of`, `last_status`, `cfg_reset`/`cfg_push`, `make_db`.
 - **Engine hook** (host only, `#ifndef ESP_PLATFORM`): `dns_engine_test_client_ip(ip)` fakes the client address for `local_only` tests.
@@ -82,7 +83,7 @@ python3 tools/device_test.py 127.0.0.1 --dns-port 5354 --no-api --host-fixtures 
 
 `eh_server` fixtures: `cname-target.test-blocked.example`, `||wild-blocked.example^`, deny `*.user-blocked.example`, allow `allowed.wild-blocked.example`, netinfo 192.168.1.2/24 gw .1.
 
-`tools/device_test.py` (stdlib only): DNS (resolve, cache TTL, 0x20, canary, bogus-priv, type 65, TCP pipelining, TC→TCP, EDNS/EDE 15, malformed packets, blocking, own hostname, temporary deny rule round trip via API) and web API (static files, auth gate, wrong password, login, every GET endpoint against `api_contract.json`, validation errors). It writes only a temporary deny rule `eh-devtest-*.example` and removes it. Verified against `eh_server` (20/20) and the mock (`--no-dns --http-port 8080 --password adminpass`, 39/39).
+`tools/device_test.py` (stdlib only): DNS (resolve, cache TTL, 0x20, canary, bogus-priv, type 65, TCP pipelining, TC→TCP, EDNS/EDE 15, malformed packets, a trickling TCP client, blocking, own hostname, temporary deny rule round trip via API) and web API (static files, auth gate, nested JSON, stalled/trickling clients, wrong password, login, every GET endpoint against `api_contract.json`, validation errors). It writes only a temporary deny rule `eh-devtest-*.example` and removes it. Verified against `eh_server` (23/23) and the mock (`--no-dns --http-port 8080 --password adminpass`, 42/42).
 
 Manual dig: zsh does not word-split variables — use a function `D(){ dig @127.0.0.1 -p 5354 "$@"; }`. macOS dig 9.10 does not know `HTTPS`; use `type65`.
 

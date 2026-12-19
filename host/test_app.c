@@ -3,11 +3,18 @@
  * check, web sessions and login lockout, updater policy, button/LED logic. */
 #include <time.h>
 #include <arpa/inet.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "auth.h"
 #include "cJSON.h"
+#include "json_in.h"
 #include "jw.h"
 #include "netutil.h"
+#include "plat.h"
+#include "plat_host.h"
+#include "rules.h"
 #include "settings.h"
 #include "test.h"
 #include "ui_logic.h"
@@ -158,6 +165,64 @@ static bool valid(const char *expect_err_part)
         stmt;                              \
         CHECK(valid(NULL));                \
     } while (0)
+
+static void nest(char *buf, const char *open, int n)
+{
+    size_t ol = strlen(open);
+    for (int i = 0; i < n; i++) {
+        memcpy(buf + (size_t)i * ol, open, ol);
+    }
+    buf[(size_t)n * ol] = 0;
+}
+
+/* Nested JSON overflowed the httpd stack (reboot without a login). */
+static void t_json_in(void)
+{
+    static char b[40000];
+    const int D = JSON_MAX_DEPTH;
+    nest(b, "[", D);
+    CHECK(json_depth_ok(b, strlen(b), D));
+    nest(b, "]", D); /* unbalanced ends do not underflow */
+    strcat(b, "[");
+    CHECK(json_depth_ok(b, strlen(b), 1));
+    nest(b, "[", D + 1);
+    CHECK(!json_depth_ok(b, strlen(b), D));
+    CHECK(json_parse_body(b) == NULL);
+    nest(b, "[", 200);
+    CHECK(json_parse_body(b) == NULL);
+    nest(b, "[", 32768);
+    CHECK(json_parse_body(b) == NULL);
+    nest(b, "{\"a\":", 60);
+    CHECK(json_parse_body(b) == NULL);
+    nest(b, "{\"a\":[", 30); /* mixed */
+    CHECK(json_parse_body(b) == NULL);
+    nest(b, " [\n", 60);
+    CHECK(json_parse_body(b) == NULL);
+    /* a string that ends with an escaped backslash does not hide brackets */
+    strcpy(b, "[\"\\\\\",");
+    nest(b + strlen(b), "[", 60);
+    CHECK(json_parse_body(b) == NULL);
+    /* deepest accepted document, balanced */
+    nest(b, "[", D);
+    nest(b + D, "]", D);
+    cJSON *j = json_parse_body(b);
+    CHECK(cJSON_IsArray(j));
+    cJSON_Delete(j);
+    /* siblings are not depth */
+    strcpy(b, "[");
+    nest(b + 1, "[],", 100);
+    strcat(b, "{}]");
+    j = json_parse_body(b);
+    CHECK_EQ_INT(cJSON_GetArraySize(j), 101);
+    cJSON_Delete(j);
+    /* brackets and escaped quotes inside strings (a password) are data */
+    j = json_parse_body("{\"password\":\"[[[[[[[[[[{{{{{{{{{{\\\"[[[[[[[[[[\"}");
+    CHECK_EQ_STR(j ? json_str(j, "password") : "", "[[[[[[[[[[{{{{{{{{{{\"[[[[[[[[[[");
+    cJSON_Delete(j);
+    CHECK(json_parse_body("{\"a\":") == NULL);
+    CHECK(json_parse_body("") == NULL);
+    CHECK(json_parse_body(NULL) == NULL);
+}
 
 static void t_settings_validate(void)
 {
@@ -521,6 +586,69 @@ static void t_net(void)
 
 /* ---- sessions and login lockout ------------------------------------------- */
 
+static void *trickle(void *arg)
+{
+    int fd = *(int *)arg;
+    for (int i = 0; i < 30 && send(fd, "x", 1, 0) == 1; i++) {
+        usleep(50 * 1000);
+    }
+    return NULL;
+}
+
+/* A silent or trickling web client must not hold the server for long. */
+static void t_net_recv(void)
+{
+    int sv[2];
+    char b[16];
+    net_rx_budget_t bu;
+    CHECK_EQ_INT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    net_rx_budget_init(&bu, 300);
+    /* data that is already there costs nothing */
+    send(sv[1], "hello", 5, 0);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, 2, 0, &bu, 300), 2);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), 3);
+    CHECK_EQ_INT(bu.left_ms, 300);
+    /* silence: given up once the budget is used, then at once */
+    int64_t t0 = plat_ms();
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), NET_RECV_TIMEOUT);
+    int64_t dt = plat_ms() - t0;
+    CHECK(dt >= 290 && dt < 1000);
+    t0 = plat_ms();
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), NET_RECV_TIMEOUT);
+    CHECK(plat_ms() - t0 < 150);
+    /* data is still accepted without waiting */
+    send(sv[1], "x", 1, 0);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), 1);
+    /* idle time refills it: a tenth, never above the maximum */
+    plat_host_advance_ms(1000);
+    send(sv[1], "x", 1, 0);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), 1);
+    CHECK(bu.left_ms >= 100 && bu.left_ms < 200);
+    plat_host_advance_ms(3600 * 1000);
+    send(sv[1], "x", 1, 0);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), 1);
+    CHECK_EQ_INT(bu.left_ms, 300);
+    /* one byte every 50 ms for 1.5 s: the waits add up */
+    pthread_t th;
+    pthread_create(&th, NULL, trickle, &sv[1]);
+    t0 = plat_ms();
+    int n, got = 0;
+    while ((n = net_recv_budget(sv[0], b, 1, 0, &bu, 300)) > 0) {
+        got++;
+    }
+    CHECK_EQ_INT(n, NET_RECV_TIMEOUT);
+    CHECK(got >= 1 && got < 25);
+    CHECK(plat_ms() - t0 < 1200);
+    pthread_join(th, NULL);
+    /* closed by the peer, bad descriptor */
+    close(sv[1]);
+    while ((n = net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300)) > 0) {
+    }
+    CHECK_EQ_INT(n, 0);
+    close(sv[0]);
+    CHECK_EQ_INT(net_recv_budget(sv[0], b, sizeof(b), 0, &bu, 300), NET_RECV_ERR);
+}
+
 static void t_auth(void)
 {
     auth_init();
@@ -765,6 +893,45 @@ static void t_upd(void)
     CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, 1 * K), 0);
     CHECK_EQ_INT(upd_pick_arena(48 * K, 30 * K, 300 * K), 26 * K); /* fragmented */
     CHECK_EQ_INT(upd_pick_arena(48 * K, 2 * K, 300 * K), 0);
+    /* a tight heap: the smallest arena may use a part of the reserve, no more */
+    const size_t low = UPD_STREAM_RESERVE_MIN + UPD_MIN_ARENA;
+    CHECK(low < UPD_STREAM_RESERVE + UPD_MIN_ARENA);
+    CHECK_EQ_INT(upd_pick_arena(64 * K, 32 * K, low), UPD_MIN_ARENA);
+    CHECK_EQ_INT(upd_pick_arena(64 * K, 32 * K, UPD_STREAM_RESERVE + UPD_MIN_ARENA - 1), UPD_MIN_ARENA);
+    CHECK_EQ_INT(upd_pick_arena(64 * K, 32 * K, UPD_STREAM_RESERVE + UPD_MIN_ARENA + K), UPD_MIN_ARENA + K);
+    CHECK(upd_pick_arena(64 * K, 32 * K, low - 1) < UPD_MIN_ARENA);
+    CHECK(upd_pick_arena(64 * K, UPD_MIN_ARENA + 4095, 300 * K) < UPD_MIN_ARENA); /* no such block */
+    /* C3 profile: without user rules the arena was at least 23 KB, with the two
+     * pointer tables of the old rule storage (2 KB) allocated.  The largest
+     * accepted set of rules must not make the update impossible. */
+    {
+        const size_t c3_free = UPD_STREAM_RESERVE + 23 * K + 2 * K;
+        char rule[32];
+        rules_init();
+        for (int l = 0; l < 2; l++) {
+            for (int i = 0; i < EH_RULES_MAX; i++) {
+                int n = snprintf(rule, sizeof(rule), "%s-%03d.filled.example", l ? "deny" : "allow", i);
+                int x = rules_add(l ? RULES_DENY : RULES_ALLOW, rule, (size_t)n);
+                CHECK(x == RULES_ADDED || x == RULES_ERR_SPACE);
+            }
+        }
+        size_t used = rules_mem();
+        CHECK(used > 11 * K);
+        CHECK_EQ_INT(upd_pick_arena(64 * K, 32 * K, c3_free - used), UPD_MIN_ARENA);
+        rules_clear(RULES_ALLOW);
+        rules_clear(RULES_DENY);
+    }
+    /* the error says what is missing; it is stored in 64 characters */
+    cfg_srcmeta_t sm;
+    char em[128];
+    upd_no_ram_msg(em, sizeof(em), 32 * K, low - 5 * K, 12 * K);
+    CHECK_EQ_STR(em, "not enough RAM: 5 KB short, remove user rules (12 KB)");
+    upd_no_ram_msg(em, sizeof(em), 20 * K, 300 * K, 100);
+    CHECK_EQ_STR(em, "not enough RAM to build the database: 6 KB short");
+    upd_no_ram_msg(em, sizeof(em), 100 * K, 300 * K, 12 * K);
+    CHECK_EQ_STR(em, "not enough free RAM to build the database");
+    upd_no_ram_msg(em, sizeof(em), 0, 0, 999 * K);
+    CHECK(strlen(em) < sizeof(sm.error));
     /* measured on the C3 (57376 free after the handshake, record set aside):
      * refused with the DNS cache in RAM, enough once the cache is suspended */
     CHECK(upd_pick_arena(64 * K, 43008, 57376 - UPD_TLS_RECORD) < UPD_MIN_ARENA);
@@ -882,9 +1049,11 @@ static void t_ui(void)
 void test_app(void)
 {
     t_jw();
+    t_json_in();
     t_settings_validate();
     t_settings_json();
     t_net();
+    t_net_recv();
     t_auth();
     t_upd();
     t_ui();

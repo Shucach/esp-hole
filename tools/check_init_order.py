@@ -13,8 +13,12 @@ the Wi-Fi priority (23), above the DNS task.
 And that main/updater.c counts every database write (job_begin) before it
 starts: without it a reboot loop erases the same flash sectors on every boot.
 
+And that request bodies are parsed with json_parse_body() (depth limit), never
+with cJSON_Parse(): nested JSON overflows the httpd stack and reboots the device.
+
 Usage: check_init_order.py [path/to/app_main.c]   exit 1 on violation
 """
+import glob
 import re
 import sys
 
@@ -59,6 +63,16 @@ def check_write_counter(path="main/updater.c"):
     return fails
 
 
+def check_json_parse():
+    fails = 0
+    for path in sorted(glob.glob("main/*.c") + glob.glob("components/eh_*/*.c")):
+        src = re.sub(r"/\*.*?\*/", "", open(path, encoding="utf-8").read(), flags=re.S)
+        if not path.endswith("/json_in.c") and re.search(r"\bcJSON_Parse\w*\s*\(", src):
+            print(f"FAIL: {path}: cJSON_Parse() without a depth limit, use json_parse_body()")
+            fails += 1
+    return fails
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "main/app_main.c"
     src = open(path, encoding="utf-8").read()
@@ -72,7 +86,7 @@ def main():
     if net < 0:
         print(f"FAIL: {NET_INIT}) not called in app_main()")
         return 1
-    fails = check_build_lock() + check_write_counter()
+    fails = check_build_lock() + check_write_counter() + check_json_parse()
     for call in NEEDS_NET:
         pos = body.find(call)
         if pos < 0:

@@ -1,7 +1,7 @@
 # eh_app - portable application logic (settings, JSON, auth, update policy,
 # UI state machines).  No ESP-IDF APIs: built and tested on the host too.
 idf_component_register(
-    SRCS "settings.c" "settings_json.c" "jw.c" "auth.c" "netutil.c" "upd_policy.c" "ui_logic.c"
+    SRCS "settings.c" "settings_json.c" "jw.c" "json_in.c" "auth.c" "netutil.c" "upd_policy.c" "ui_logic.c"
     INCLUDE_DIRS "include"
     REQUIRES eh_core json
     PRIV_REQUIRES lwip)

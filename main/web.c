@@ -21,6 +21,7 @@
 
 #include "auth.h"
 #include "cJSON.h"
+#include "json_in.h"
 #include "jw.h"
 #include "netutil.h"
 #include "settings.h"
@@ -126,17 +127,14 @@ static cJSON *read_json(httpd_req_t *req, size_t max)
     size_t got = 0;
     while (got < req->content_len) {
         int n = httpd_req_recv(req, buf + got, req->content_len - got);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        }
-        if (n <= 0) {
+        if (n <= 0) { /* closed, or too slow (sess_recv): no retry */
             free(buf);
             return NULL;
         }
         got += (size_t)n;
     }
     buf[got] = '\0';
-    cJSON *j = cJSON_Parse(buf);
+    cJSON *j = json_parse_body(buf); /* never cJSON_Parse: see json_in.h */
     free(buf);
     return j;
 }
@@ -291,7 +289,10 @@ static esp_err_t h_login(httpd_req_t *req)
         return send_json_msg(req, "429 Too Many Requests", false, m);
     }
     cJSON *j = read_json(req, 256);
-    const char *pw = j ? json_str(j, "password") : NULL;
+    if (!j) { /* not a password guess: does not count for the lockout */
+        return send_json_msg(req, "400 Bad Request", false, "invalid JSON");
+    }
+    const char *pw = json_str(j, "password");
     bool ok = pw && admin_set() && config_admin_check(pw);
     cJSON_Delete(j);
     auth_login_result(ok, now);
@@ -888,7 +889,12 @@ static esp_err_t h_rules_get(httpd_req_t *req)
 static esp_err_t h_rules_post(httpd_req_t *req)
 {
     GATE(req);
-    cJSON *j = read_json(req, 16384);
+    /* a full set of rules, with JSON escapes */
+    const size_t max_body = EH_RULES_TEXT_MAX + 4096;
+    if (req->content_len > max_body) {
+        return send_json_msg(req, "400 Bad Request", false, rules_result_str(RULES_ERR_SPACE));
+    }
+    cJSON *j = read_json(req, max_body);
     if (!j) {
         return send_json_msg(req, "400 Bad Request", false, "invalid JSON");
     }
@@ -904,23 +910,26 @@ static esp_err_t h_rules_post(httpd_req_t *req)
     } else if (strcmp(op, "add") == 0 && dom) {
         int r = rules_add(l, dom, strlen(dom));
         ok = r >= 0;
-        snprintf(msg, sizeof(msg), "%s", r == 0 ? "added" : r == 1 ? "already present" : r == -2 ? "list is full"
-                                                                                               : "invalid domain");
+        snprintf(msg, sizeof(msg), "%s", rules_result_str(r));
     } else if (strcmp(op, "remove") == 0 && dom) {
         ok = rules_remove(l, dom, strlen(dom)) == 0;
         snprintf(msg, sizeof(msg), "%s", ok ? "removed" : "not found");
     } else if (strcmp(op, "set") == 0 && text) {
         uint32_t bad = 0;
         int n = rules_set_text(l, text, strlen(text), &bad);
-        ok = true;
-        snprintf(msg, sizeof(msg), "%d rules saved, %u rejected", n, (unsigned)bad);
+        ok = n >= 0;
+        if (ok) {
+            snprintf(msg, sizeof(msg), "%d rules saved, %u rejected", n, (unsigned)bad);
+        } else {
+            snprintf(msg, sizeof(msg), "%s", rules_result_str(n));
+        }
     } else {
         snprintf(msg, sizeof(msg), "unknown operation");
     }
     cJSON_Delete(j);
     if (ok && config_rules_save() != ESP_OK) {
         ok = false;
-        snprintf(msg, sizeof(msg), "could not save rules to flash");
+        snprintf(msg, sizeof(msg), "could not save rules to flash, change undone");
     }
     return send_json_msg(req, ok ? NULL : "400 Bad Request", ok, msg);
 }
@@ -1073,6 +1082,7 @@ static esp_err_t h_import(httpd_req_t *req)
     }
     eh_settings_t *s = malloc(sizeof(*s));
     char err[160] = "";
+    char msg[160] = "configuration imported";
     bool ok = false;
     if (s) {
         config_get(s);
@@ -1082,25 +1092,41 @@ static esp_err_t h_import(httpd_req_t *req)
     if (ok) {
         updater_sources_changed();
         const cJSON *rules = cJSON_GetObjectItemCaseSensitive(j, "rules");
-        for (int l = 0; l < 2 && cJSON_IsObject(rules); l++) {
-            const cJSON *arr = cJSON_GetObjectItemCaseSensitive(rules, l == RULES_ALLOW ? "allow" : "deny");
-            if (!cJSON_IsArray(arr)) {
-                continue;
+        const cJSON *arr[2] = {cJSON_GetObjectItemCaseSensitive(rules, "allow"),
+                               cJSON_GetObjectItemCaseSensitive(rules, "deny")};
+        /* clear both first: they share the size limit */
+        for (int l = 0; l < 2; l++) {
+            if (cJSON_IsArray(arr[l])) {
+                rules_clear((rules_list_t)l);
+            } else {
+                arr[l] = NULL;
             }
-            rules_clear((rules_list_t)l);
+        }
+        unsigned skipped = 0;
+        int why = 0;
+        for (int l = 0; l < 2; l++) {
             const cJSON *it;
-            cJSON_ArrayForEach(it, arr)
+            cJSON_ArrayForEach(it, arr[l])
             {
-                if (cJSON_IsString(it)) {
-                    rules_add((rules_list_t)l, it->valuestring, strlen(it->valuestring));
+                int r = cJSON_IsString(it) ? rules_add((rules_list_t)l, it->valuestring, strlen(it->valuestring))
+                                           : RULES_ERR_INVALID;
+                if (r < 0) {
+                    skipped++;
+                    why = r;
                 }
             }
         }
-        config_rules_save();
+        if (skipped) {
+            snprintf(msg, sizeof(msg), "configuration imported, %u rules skipped: %s", skipped, rules_result_str(why));
+        }
+        if (config_rules_save() != ESP_OK) {
+            ok = false;
+            snprintf(err, sizeof(err), "settings imported, but the rules could not be saved to flash");
+        }
     }
     cJSON_Delete(settings);
     cJSON_Delete(j);
-    return send_json_msg(req, ok ? NULL : "400 Bad Request", ok, ok ? "configuration imported" : err);
+    return send_json_msg(req, ok ? NULL : "400 Bad Request", ok, ok ? msg : err);
 }
 
 /* ---- diagnostics ---------------------------------------------------------- */
@@ -1171,6 +1197,33 @@ static esp_err_t h_coredump_erase(httpd_req_t *req)
     return send_json_msg(req, NULL, r == ESP_OK, r == ESP_OK ? "core dump erased" : esp_err_to_name(r));
 }
 
+/* ---- connections ---------------------------------------------------------- */
+
+/* One task serves all clients: how long one of them may keep it waiting for
+ * request data (headers and body, see net_recv_budget). */
+#define CLIENT_WAIT_MS 5000
+
+static int sess_recv(httpd_handle_t hd, int fd, char *buf, size_t len, int flags)
+{
+    net_rx_budget_t *b = httpd_sess_get_transport_ctx(hd, fd);
+    if (!b) {
+        return HTTPD_SOCK_ERR_FAIL;
+    }
+    int n = net_recv_budget(fd, buf, len, flags, b, CLIENT_WAIT_MS);
+    return n >= 0 ? n : n == NET_RECV_TIMEOUT ? HTTPD_SOCK_ERR_TIMEOUT : HTTPD_SOCK_ERR_FAIL;
+}
+
+static esp_err_t sess_open(httpd_handle_t hd, int fd)
+{
+    net_rx_budget_t *b = malloc(sizeof(*b));
+    if (!b) {
+        return ESP_ERR_NO_MEM;
+    }
+    net_rx_budget_init(b, CLIENT_WAIT_MS);
+    httpd_sess_set_transport_ctx(hd, fd, b, free);
+    return httpd_sess_set_recv_override(hd, fd, sess_recv);
+}
+
 /* ---- start ---------------------------------------------------------------- */
 
 esp_err_t web_start(void)
@@ -1182,6 +1235,7 @@ esp_err_t web_start(void)
     cfg.lru_purge_enable = true;
     cfg.stack_size = 6144;
     cfg.task_priority = 4;
+    cfg.open_fn = sess_open;
     cfg.recv_wait_timeout = 5;
     cfg.send_wait_timeout = 5;
     cfg.uri_match_fn = httpd_uri_match_wildcard;

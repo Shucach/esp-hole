@@ -38,6 +38,7 @@ bool config_admin_check(const char *password);
 esp_err_t config_admin_set(const char *password);
 
 esp_err_t config_rules_load(void);
+/* On failure the rules in RAM are reloaded from flash (the change is undone). */
 esp_err_t config_rules_save(void);
 
 esp_err_t config_srcmeta_load(cfg_srcmeta_t meta[EH_MAX_SOURCES]);

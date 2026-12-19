@@ -86,7 +86,42 @@ void plat_mutex_unlock(plat_mutex_t *m)
     pthread_mutex_unlock(&m->m);
 }
 
-void plat_wdt_feed(void) {}
+/* Watchdog: only measures (real time, the virtual clock would add fake gaps). */
+static volatile int64_t s_wdt_max_gap;
+static volatile int64_t s_wdt_reset_at;
+static __thread int64_t t_wdt_last; /* 0 = not subscribed */
+
+static int64_t real_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+void plat_host_wdt_reset(void)
+{
+    __atomic_store_n(&s_wdt_reset_at, real_ms(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s_wdt_max_gap, 0, __ATOMIC_SEQ_CST);
+}
+
+int64_t plat_host_wdt_max_gap(void)
+{
+    return __atomic_load_n(&s_wdt_max_gap, __ATOMIC_SEQ_CST);
+}
+
+void plat_wdt_feed(void)
+{
+    if (!t_wdt_last) {
+        return;
+    }
+    int64_t now = real_ms(), from = t_wdt_last, reset = __atomic_load_n(&s_wdt_reset_at, __ATOMIC_SEQ_CST);
+    t_wdt_last = now;
+    int64_t gap = now - (from > reset ? from : reset);
+    int64_t max = __atomic_load_n(&s_wdt_max_gap, __ATOMIC_SEQ_CST);
+    while (gap > max &&
+           !__atomic_compare_exchange_n(&s_wdt_max_gap, &max, gap, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    }
+}
 void plat_yield(void) {}
 
 uint32_t plat_crc32(uint32_t crc, const void *buf, size_t len)
@@ -163,5 +198,12 @@ void plat_sleep_ms(uint32_t ms)
     usleep(ms * 1000);
 }
 
-void plat_wdt_add_self(void) {}
-void plat_wdt_remove_self(void) {}
+void plat_wdt_add_self(void)
+{
+    t_wdt_last = real_ms();
+}
+
+void plat_wdt_remove_self(void)
+{
+    t_wdt_last = 0;
+}

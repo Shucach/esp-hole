@@ -15,9 +15,11 @@
 #include "dns_engine.h"
 #include "esp_app_desc.h"
 #include "esp_chip_info.h"
+#include "esp_core_dump.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "gravity.h"
 #include "monitor.h"
@@ -69,10 +71,31 @@ static void print_banner(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
+/*
+ * The core dump partition of a board that ran other firmware, or that lost
+ * power while dumping, holds garbage: ESP-IDF logs an error for it at every
+ * boot.  Erase it once; a blank partition and a readable dump are left alone.
+ */
+static void coredump_cleanup(void)
+{
+    const esp_partition_t *p =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    uint32_t size = UINT32_MAX;
+    if (!p || esp_partition_read(p, 0, &size, sizeof(size)) != ESP_OK || size == UINT32_MAX) {
+        return;
+    }
+    esp_err_t r = esp_core_dump_image_check();
+    if (r == ESP_ERR_INVALID_SIZE || r == ESP_ERR_INVALID_CRC) {
+        r = esp_core_dump_image_erase();
+        ESP_LOGW(TAG, "unreadable core dump erased: %s", esp_err_to_name(r));
+    }
+}
+
 void app_main(void)
 {
     ESP_ERROR_CHECK(config_init());
     print_banner();
+    coredump_cleanup();
 
     eh_settings_t *s = malloc(sizeof(*s));
     config_get(s);

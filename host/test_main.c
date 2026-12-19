@@ -1,3 +1,5 @@
+#include <signal.h>
+
 #include "test.h"
 
 int g_failures;
@@ -5,6 +7,7 @@ int g_checks;
 
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN); /* lwIP has no signals: send() just fails */
     const char *hosts = argc > 1 ? argv[1] : NULL;
     printf("domain...\n");
     test_domain();
@@ -14,6 +17,7 @@ int main(int argc, char **argv)
     test_dns_msg();
     printf("rules...\n");
     test_rules();
+    test_rules_storage();
     printf("cache...\n");
     test_cache();
     printf("fuzz...\n");

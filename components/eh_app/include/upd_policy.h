@@ -34,6 +34,10 @@ extern "C" {
  * C3), the rest is the safety margin for DNS, Wi-Fi and the web UI.  A bigger
  * arena would only save a few runs. */
 #define UPD_STREAM_RESERVE (50 * 1024)
+/* With many user rules that much is not left: rather than refusing the update,
+ * the smallest arena may use a part of the margin.  38 KB still covers the
+ * queued packets and ~20 KB for everything else. */
+#define UPD_STREAM_RESERVE_MIN (38 * 1024)
 /* Smaller arenas give more than BLDB_MAX_RUNS runs for a list that fills a C3
  * slot (~105k domains), i.e. the build would fail after the download. */
 #define UPD_MIN_ARENA (22 * 1024)
@@ -68,9 +72,14 @@ bool upd_lend_cache(size_t want, size_t free_heap);
 
 /* Sort arena, picked after the TLS handshake: wanted size limited by the
  * largest free block (minus 4 KB) and by free heap minus the streaming
- * reserve, both measured with the TLS record block set aside.  0 if nothing
- * is left. */
+ * reserve, both measured with the TLS record block set aside.  If that gives
+ * less than UPD_MIN_ARENA, UPD_MIN_ARENA when UPD_STREAM_RESERVE_MIN still
+ * stays free.  0 if nothing is left. */
 size_t upd_pick_arena(size_t want, size_t largest_block, size_t free_heap);
+
+/* Error text (below 64 characters) when no arena was possible: how much is
+ * missing, and the user rules if they are a noticeable part of it. */
+void upd_no_ram_msg(char *err, size_t errlen, size_t largest_block, size_t free_heap, size_t rules_bytes);
 
 /* Does the active database (db_valid) come from exactly the enabled sources? */
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid);

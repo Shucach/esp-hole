@@ -2,9 +2,13 @@
 #include "netutil.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+
+#include "plat.h"
 
 bool net_parse_ip4(const char *s, uint32_t *out)
 {
@@ -86,4 +90,47 @@ bool net_client_is_lan6(const uint8_t a[16], uint32_t ap_ip)
         return net_client_is_lan4(ip, ap_ip);
     }
     return (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) || (a[0] & 0xFE) == 0xFC; /* link-local, ULA */
+}
+
+void net_rx_budget_init(net_rx_budget_t *b, int32_t max_ms)
+{
+    b->left_ms = max_ms;
+    b->at_ms = plat_ms();
+}
+
+int net_recv_budget(int fd, void *buf, size_t len, int flags, net_rx_budget_t *b, int32_t max_ms)
+{
+    int64_t now = plat_ms();
+    int64_t left = b->left_ms + (now - b->at_ms) / 10;
+    left = left > max_ms ? max_ms : left;
+    int r;
+    for (;;) {
+        ssize_t n = recv(fd, buf, len, flags | MSG_DONTWAIT);
+        if (n >= 0) {
+            r = (int)n;
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            r = NET_RECV_ERR;
+            break;
+        }
+        if (left <= 0) {
+            r = NET_RECV_TIMEOUT;
+            break;
+        }
+        fd_set f;
+        FD_ZERO(&f);
+        FD_SET(fd, &f);
+        struct timeval tv = {(long)(left / 1000), (int)(left % 1000) * 1000};
+        if (select(fd + 1, &f, NULL, NULL, &tv) < 0 && errno != EINTR) {
+            r = NET_RECV_ERR;
+            break;
+        }
+        int64_t t = plat_ms();
+        left -= t - now;
+        now = t;
+    }
+    b->left_ms = (int32_t)(left > 0 ? left : 0);
+    b->at_ms = now;
+    return r;
 }

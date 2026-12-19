@@ -26,6 +26,25 @@ bool net_client_is_lan4(uint32_t ip, uint32_t ap_ip);
 /* IPv6: link-local, ULA, or an IPv4-mapped address that passes the above. */
 bool net_client_is_lan6(const uint8_t a[16], uint32_t ap_ip);
 
+/*
+ * Receive for a server that handles one request at a time (esp_http_server): a
+ * timeout per recv() is not enough, a client that stays silent or sends a byte
+ * now and then would keep everybody else out.  Every connection may make the
+ * server wait max_ms in total; a tenth of the time it does not wait is given
+ * back, so that long-lived connections do not run out.
+ */
+typedef struct {
+    int32_t left_ms;
+    int64_t at_ms; /* end of the last call */
+} net_rx_budget_t;
+
+#define NET_RECV_ERR (-1)
+#define NET_RECV_TIMEOUT (-2) /* budget used up */
+
+void net_rx_budget_init(net_rx_budget_t *b, int32_t max_ms);
+/* Like recv(): bytes received, 0 = closed by the peer, or one of the above. */
+int net_recv_budget(int fd, void *buf, size_t len, int flags, net_rx_budget_t *b, int32_t max_ms);
+
 #ifdef __cplusplus
 }
 #endif

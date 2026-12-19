@@ -42,6 +42,7 @@ void test_domain(void);
 void test_bldb(const char *hosts_path);
 void test_dns_msg(void);
 void test_rules(void);
+void test_rules_storage(void);
 void test_cache(void);
 void test_fuzz(void);
 void test_gravity(void);

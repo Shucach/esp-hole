@@ -23,6 +23,7 @@ import random
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -196,6 +197,17 @@ class Api:
             except ValueError:
                 return e.code, {}
 
+    def post_raw(self, path, data):
+        """status of a POST with arbitrary bytes, None if the device did not answer"""
+        req = urllib.request.Request(self.base + path, data, {"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except OSError:
+            return None
+
     def raw(self, path):
         try:
             with urllib.request.urlopen(self.base + path, timeout=15) as r:
@@ -233,6 +245,13 @@ def test_api(api, password, contract):
             check(b"/app.js" in body, "index.html references app.js")
     st, _ = api.call("/api/status")
     check(st == 401, "/api/status needs login", st)
+    # nested JSON used to overflow the httpd stack: reboot without a login
+    for what, body in (("[", b"[" * 200), ('{"a":', b'{"a":' * 50)):
+        st = api.post_raw("/api/login", body)
+        check(st == 400, f"deeply nested {what} rejected with 400", st)
+    st, _ = api.call("/api/auth")
+    check(st == 200, "device alive after nested JSON", st)
+    test_http_slow(api)
     if a.get("setup"):
         print("  (device is in first-run setup mode; skipping authenticated checks)")
         return None
@@ -312,6 +331,8 @@ def test_dns(dns, api, status, host_fixtures, blocked_domain):
     time.sleep(0.2)
     check(dns.udp("example.org") is not None, "still answering after malformed packets")
 
+    test_tcp_slow(dns)
+
     db_valid = status and status.get("db", {}).get("valid")
     if host_fixtures:
         r = dns.udp("cname-target.test-blocked.example")
@@ -356,6 +377,68 @@ def test_dns(dns, api, status, host_fixtures, blocked_domain):
             check(st == 200, "remove temporary deny rule", j)
             r = dns.udp(name)
             check(r and a_of(r) != ["0.0.0.0"], "rule removed -> not blocked", a_of(r))
+
+
+def test_http_slow(api):
+    """One task serves the web UI: a client that does not finish its request
+    must be dropped, not waited for."""
+    host, port = api.base[7:].rsplit(":", 1)
+    head = b"POST /api/login HTTP/1.1\r\nHost: x\r\n"
+    for what, start, drip in (("body never sent", head + b"Content-Length: 100\r\n\r\n{", b""),
+                              ("trickled body", head + b"Content-Length: 200\r\n\r\n{", b" "),
+                              ("trickled headers", head + b"X-Slow: ", b"a")):
+        bad = socket.create_connection((host, int(port)), timeout=5)
+        stop = threading.Event()
+
+        def drip_loop():
+            try:
+                while drip and not stop.wait(0.4):
+                    bad.sendall(drip)
+            except OSError:
+                pass  # dropped by the server, as it should be
+
+        bad.sendall(start)
+        th = threading.Thread(target=drip_loop)
+        th.start()
+        time.sleep(0.3)
+        t0 = time.time()
+        try:
+            st, _ = api.call("/api/auth")
+        except OSError as e:
+            st = e
+        dt = time.time() - t0
+        stop.set()
+        th.join()
+        bad.close()
+        check(st == 200 and dt < 8, f"web UI answers despite a stalled client ({what})", f"{st} {dt:.1f} s")
+
+
+def test_tcp_slow(dns):
+    """One client trickles a query for longer than the task watchdog allows
+    (15 s); it must be cut off, and others must be served meanwhile."""
+    slow = socket.create_connection((dns.host, dns.port), timeout=5)
+    slow.settimeout(0.5)
+    slow.sendall(b"\x01")  # length prefix 0x0100: the query never completes
+    t0 = time.time()
+    served, closed = 0, None
+    while time.time() - t0 < 8 and closed is None:
+        try:
+            slow.sendall(b"\x00")
+            if slow.recv(1) == b"":
+                closed = time.time() - t0
+        except socket.timeout:
+            pass
+        except OSError:
+            closed = time.time() - t0
+        if served < 2:
+            try:
+                served += len(dns.tcp(["example.com"]))
+            except OSError:
+                pass
+    slow.close()
+    check(served == 2, "TCP clients served while another one stalls", served)
+    check(closed is not None and closed < 7, "stalled TCP client is disconnected", closed)
+    check(dns.udp("example.com") is not None, "UDP answering after the stalled TCP client")
 
 
 def api_settings_hostname(api):

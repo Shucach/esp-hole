@@ -17,7 +17,7 @@ EspHole is a DNS server for the home network that runs on an ESP32 microcontroll
 - CNAME chain inspection: if an allowed domain leads to a blocked one through a CNAME, it is blocked.
 - TTL-aware cache (LRU, 3 slot classes), serve-stale (RFC 8767) when the upstream is unavailable.
 - Up to 3 upstream servers, retries with failover, marking a server as "down", SERVFAIL/REFUSED → another server, random IDs and response source checks (anti-spoofing).
-- Per-client rate limiting (1000 queries / 60 s), local clients only (off by default, configurable).
+- Per-client rate limiting, on by default: 1000 queries / 60 s, then REFUSED until the period ends (Settings → DNS; 0 turns it off). Only clients from the local network are served (on by default).
 - Own names: `esphole` and `esphole.lan` → device IP (and the reverse PTR).
 - Canary domains (`use-application-dns.net`, iCloud Private Relay) → NXDOMAIN, so that browsers do not bypass the filter via DoH.
 - Reverse lookups for private networks are not forwarded outside (bogus-priv).
@@ -32,7 +32,7 @@ EspHole is a DNS server for the home network that runs on an ESP32 microcontroll
 - Exact domain comparison (no hashes) → no false positives caused by collisions.
 
 **User rules**
-- Allowlist and denylist, up to 256 rules each (C3), `example.com` or `*.example.com` (a wildcard covers both the domain itself and all its subdomains).
+- Allowlist and denylist, up to 256 rules each (C3), `example.com` or `*.example.com` (a wildcard covers both the domain itself and all its subdomains). All rules together may take up to 12 KB of text (C3) / 24 KB (S3), e.g. 512 rules of 23 characters; a rule that does not fit is refused with a message. The limit keeps enough RAM free for the blocklist update.
 - Priority: the most specific user rule wins (exact name > longer wildcard > shorter wildcard); on a tie, allow wins. Any allow rule overrides the blocklists; deny always blocks.
 
 **Web interface** (`http://<IP>/` or `http://esphole/`)
@@ -235,7 +235,7 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 
 **Capacity (C3, 1.28 MB slot):** the limit is the runs phase (≈ 12 bytes/domain); depending on the list this gives ≈ 75–105 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). StevenBlack unified (~92 thousand) fits; large sets (OISD full, HaGeZi Pro) fit only on the S3 profile (2.9 MB slot, ≈ 240 thousand). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
 
-**Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~27 KB of heap stays free (measured).
+**Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~22 KB of heap stays free (measured, also with the user rules filled up). With many user rules the update falls back to the smallest arena (22 KB) and a smaller reserve; if even that does not fit, the update ends with "not enough RAM: N KB short" and the previous database stays active.
 
 ---
 
@@ -245,7 +245,7 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 - No DoH/DoT to the upstream (classic DNS on port 53). Clients with their own DoH/DoT (Chrome "Secure DNS" with a manually chosen provider, Android Private DNS, VPN) bypass any DNS filter; this has to be turned off on the devices or blocked on the router.
 - Regular expressions and cosmetic Adblock rules are ignored (cosmetic rules have no meaning at the DNS level).
 - Log time in the UI is valid after NTP synchronization; before that it is counted from start-up.
-- One DNS TCP client at a time (TCP is rarely used, only for large answers).
+- Up to 3 DNS TCP connections at a time (TCP is rarely used, only for large answers); their queries are answered one after another, each within 6 s.
 - C3 performance: hundreds of queries/s from the cache, which leaves plenty of headroom for a home network (dozens of devices).
 
 ---

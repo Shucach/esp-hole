@@ -168,6 +168,32 @@ test('theme: dark by default, switch is remembered, works before login', async (
   assert.equal(boot({}, '', { eh_theme: 'xyz' }).d.documentElement.dataset.theme, 'dark');
 });
 
+test('logo: header, login page and favicon show the same drawing', () => {
+  const ui = boot();
+  const rings = root => [...root.querySelectorAll('circle')].map(c => ['cx', 'cy', 'r', 'fill'].map(a => c.getAttribute(a)).join());
+  const logo = rings(ui.$('.brand #logo'));
+  assert.equal(logo.length, 4);
+  assert.equal(ui.$('#p-login .logo use').getAttribute('href'), '#logo');
+  const src = decodeURIComponent(ui.$('link[rel=icon]').getAttribute('href').replace('data:image/svg+xml,', ''));
+  assert.deepEqual(rings(new ui.w.DOMParser().parseFromString(src, 'image/svg+xml')), logo);
+});
+
+test('accent colours are readable in both themes', () => {
+  const css = readFileSync(path.join(here, '..', 'style.css'), 'utf8');
+  const vars = sel => Object.fromEntries([...css.slice(css.indexOf(sel + '{')).split('}')[0].matchAll(/--([\w-]+):(#[0-9a-f]+)/g)].map(m => [m[1], m[2]]));
+  const lum = h => (h.length === 4 ? h.slice(1).replace(/./g, '$&$&') : h.slice(1)).match(/../g)
+    .map(x => parseInt(x, 16) / 255).map(x => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4))
+    .reduce((s, x, i) => s + x * [0.2126, 0.7152, 0.0722][i], 0);
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  for (const sel of [':root', ':root[data-theme=light]']) {
+    const v = vars(sel);
+    for (const [fg, bg, min] of [['on-solid', 'solid', 4.5], ['accent', 'card', 4.5], ['accent', 'chip', 4.5], ['accent', 'accent-bg', 4.5], ['c-ok', 'card', 3], ['c-blk', 'card', 3]]) {
+      assert.ok(v[fg] && v[bg], `${sel}: --${fg} / --${bg} defined`);
+      assert.ok(ratio(v[fg], v[bg]) >= min, `${sel}: ${fg} on ${bg} = ${ratio(v[fg], v[bg]).toFixed(2)}`);
+    }
+  }
+});
+
 test('dashboard: numbers, chart, tables; no HTML injection', async () => {
   const ui = boot();
   await login(ui);

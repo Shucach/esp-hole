@@ -16,6 +16,7 @@ Nothing else is written.
 Exit status 0 when every check passes.
 """
 import argparse
+import gzip
 import json
 import os
 import random
@@ -198,7 +199,10 @@ class Api:
     def raw(self, path):
         try:
             with urllib.request.urlopen(self.base + path, timeout=15) as r:
-                return r.status, r.headers, r.read()
+                body = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":  # the firmware always sends the UI gzipped
+                    body = gzip.decompress(body)
+                return r.status, r.headers, body
         except urllib.error.HTTPError as e:
             return e.code, e.headers, b""
 

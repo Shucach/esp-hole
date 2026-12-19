@@ -29,6 +29,8 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
 
 ## Common problems
 
+- **No Wi-Fi, no setup AP, serial repeats `invalid header: 0x00000000`**: the ROM cannot read the flash, the firmware never starts (not a Wi-Fi problem). Run `esptool --chip esp32c3 -p PORT flash_id`. Manufacturer `00`/device `0000` = the flash chip does not answer; `read_flash` then returns all zeros, which is NOT the real content. A chip reset does not power-cycle the flash: unplug USB and everything on the 5V/3V3 pins for ~30 s, check for shorts, retry `flash_id`. ID back (XMC, 4 MB) -> compare the contents with `build/`, reflash only if they differ. Still `00` -> suspect the hardware, try another board. (`0xffffffff` instead of zeros usually means blank flash -> reflash.) Seen 2026-12-19, root cause not confirmed yet.
+
 - **Boot loop with `assert failed: tcpip_send_msg_wait_sem ... (Invalid mbox)`**: a socket was created before `esp_netif_init()` (start-up order, esphole-dev invariant 9). Decode the backtrace: `$(ls ~/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-addr2line) -pfiaC -e build/esphole.elf <addresses from "Stack memory">` — the `0x42xxxxxx`/`0x40xxxxxx` words are return addresses; the first project frame names the caller. Happened on the first flash (2026-12-18).
 
 - **Wi-Fi does not connect / drops (SuperMini)**: antenna mismatch is typical. Try TX power 8.5 → 7–11 dBm in Settings; check `last_reason` in `/api/status` (e.g. 201 no AP found, 15/204 wrong password/handshake). Keep the board away from metal/USB hubs.
@@ -41,6 +43,7 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
   - `database capacity exceeded` → lists too big for the slot (C3 ≈ 105k domains).
   - `list shrank ...` / `too many invalid lines` → protection triggered; check the source URL.
   The previous database always stays active on failure.
+- **`updater: N database writes in a row were interrupted by a reset or power loss`**: automatic writes are held back 15 min .. 4 h (NVS `dbtries`, cleared by the next write that ends cleanly; a manual update ignores the hold). Find out why the board resets during updates: reset reason in the banner, power supply (no QC/multi-port chargers that power-cycle their outputs), coredump.
 - **DNS not answering**: `status` → is DNS running, `pending` count, upstream `DOWN`? `local_only` + client outside private ranges → REFUSED. Rate limit (default 1000/60 s per client) → REFUSED in log.
 - **Some ads not blocked**: client uses DoH/DoT/VPN or a secondary public DNS from DHCP; `check <domain>` shows the decision and reason; CNAME inspection may be disabled.
 - **Web UI unreachable**: only LAN/private clients are served (403 otherwise); after 5 wrong passwords login is locked for 30 s…15 min; forgotten password → console `passwd`.

@@ -353,6 +353,31 @@ esp_err_t config_srcmeta_save(const cfg_srcmeta_t meta[EH_MAX_SOURCES])
     return r;
 }
 
+uint32_t config_db_tries_get(void)
+{
+    uint32_t n = 0;
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u32(h, "dbtries", &n);
+        nvs_close(h);
+    }
+    return n;
+}
+
+esp_err_t config_db_tries_set(uint32_t n)
+{
+    nvs_handle_t h;
+    esp_err_t r = nvs_open(NS, NVS_READWRITE, &h);
+    if (r == ESP_OK) {
+        r = nvs_set_u32(h, "dbtries", n);
+        if (r == ESP_OK) {
+            r = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    return r;
+}
+
 esp_err_t config_factory_reset(void)
 {
     ESP_LOGW(TAG, "factory reset");

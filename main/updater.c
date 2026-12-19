@@ -39,6 +39,9 @@ static SemaphoreHandle_t s_lock;
 static updater_status_t s_st;
 static cfg_srcmeta_t s_meta[EH_MAX_SOURCES];
 static int64_t s_next_try;
+static bool s_job;                   /* database write in progress (updater task) */
+static volatile bool s_compact_due;  /* interrupted build waits for compaction */
+static volatile uint32_t s_hold_until; /* uptime (s): no automatic database write before */
 
 static void st_lock(void)
 {
@@ -68,6 +71,35 @@ static void set_state(upd_state_t st, int src)
         s_st.total = -1;
     }
     st_unlock();
+}
+
+/*
+ * Bracket every database write.  The counter is in NVS: it must survive the
+ * reset or power loss that interrupted the write (see upd_boot_hold_s).
+ */
+static void job_begin(void)
+{
+    if (!s_job) {
+        s_job = true;
+        if (config_db_tries_set(config_db_tries_get() + 1) != ESP_OK) {
+            ESP_LOGW(TAG, "cannot store the database write counter");
+        }
+    }
+}
+
+static void job_end(void)
+{
+    if (s_job) {
+        s_job = false;
+        s_hold_until = 0;
+        config_db_tries_set(0);
+    }
+}
+
+static uint32_t hold_left_s(void)
+{
+    uint32_t until = s_hold_until, up = plat_uptime_s();
+    return until > up ? until - up : 0;
 }
 
 /* ---- HTTP ------------------------------------------------------------- */
@@ -397,6 +429,7 @@ static bool run_update(bool force, char *res, size_t reslen)
     }
 
     int berr = 0;
+    job_begin();
     bldb_builder_t *b = gravity_build_begin(0, &berr); /* arena: see download_source */
     if (!b) {
         snprintf(res, reslen, "cannot start build: %s", bldb_strerror(berr));
@@ -503,6 +536,7 @@ static void update_task(void *arg)
     gravity_get_info(&gi);
     if (gi.valid && gi.kind == BLDB_KIND_RUNS) {
         set_state(UPD_COMPACTING, -1);
+        job_begin();
         gravity_compact_if_needed();
     }
     bool ok;
@@ -514,6 +548,7 @@ static void update_task(void *arg)
     } else {
         ok = res && run_update(force, res, 112);
     }
+    job_end();
     if (res) {
         set_result(res);
     }
@@ -574,6 +609,11 @@ void updater_tick(void)
     if (!s_st.running && !cache_resume()) {
         ESP_LOGW(TAG, "DNS cache still off: no memory");
     }
+    uint32_t hold = hold_left_s();
+    if (s_compact_due && !s_st.running && hold == 0) {
+        s_compact_due = !start_task(MODE_COMPACT_ONLY);
+        return;
+    }
     if (s_st.running || !wifi_mgr_connected() || !time_synced()) {
         return;
     }
@@ -589,6 +629,9 @@ void updater_tick(void)
     free(s);
     int64_t now = plat_epoch();
     int64_t due = upd_next_due(match, match ? last_good_check() : 0, interval_h, hour, s_next_try, now);
+    if (hold && due < now + hold) {
+        due = now + hold;
+    }
     st_lock();
     s_st.next_run = enabled ? due : 0;
     st_unlock();
@@ -627,13 +670,20 @@ void updater_init(void)
     s_st.source = -1;
     s_st.total = -1;
     config_srcmeta_load(s_meta);
+    uint32_t tries = config_db_tries_get();
+    uint32_t hold = upd_boot_hold_s(tries);
+    if (hold) {
+        s_hold_until = plat_uptime_s() + hold;
+        ESP_LOGW(TAG, "%u database writes in a row were interrupted by a reset or power loss: next one in %u s",
+                 (unsigned)tries, (unsigned)hold);
+    }
     gravity_info_t gi;
     gravity_get_info(&gi);
     if (gi.valid) {
         s_st.last_ok = gi.built_at;
         if (gi.kind == BLDB_KIND_RUNS) {
             /* Interrupted before compaction: finish it in the background. */
-            start_task(MODE_COMPACT_ONLY);
+            s_compact_due = hold > 0 || !start_task(MODE_COMPACT_ONLY);
         }
     }
 }

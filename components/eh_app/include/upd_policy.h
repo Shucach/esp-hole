@@ -53,6 +53,12 @@ int upd_changed(int status, const char *etag, const char *last_modified, const c
 /* Delay before retry number `fails` (1 = first failure). */
 uint32_t upd_backoff_s(uint32_t fails);
 
+/* Delay after boot before flash is rewritten again, when the last
+ * `interrupted` database writes never finished (crash, watchdog, power loss).
+ * One interruption is retried at once; more back off like failures, so a
+ * reboot loop cannot erase the same sectors on every boot. */
+uint32_t upd_boot_hold_s(uint32_t interrupted);
+
 /* Enough heap to start downloading without starving the DNS service? */
 bool upd_heap_ok(size_t free_heap, size_t largest_block);
 

@@ -750,6 +750,13 @@ static void t_upd(void)
     CHECK_EQ_INT(upd_backoff_s(5), 4 * 3600);
     CHECK_EQ_INT(upd_backoff_s(50), 4 * 3600);
 
+    /* interrupted database writes: one is retried at boot, a loop backs off */
+    CHECK_EQ_INT(upd_boot_hold_s(0), 0);
+    CHECK_EQ_INT(upd_boot_hold_s(1), 0);
+    CHECK_EQ_INT(upd_boot_hold_s(2), 15 * 60);
+    CHECK_EQ_INT(upd_boot_hold_s(3), 30 * 60);
+    CHECK_EQ_INT(upd_boot_hold_s(UINT32_MAX), 4 * 3600);
+
     /* arena is picked after the TLS handshake: keep UPD_STREAM_RESERVE free */
     const size_t K = 1024;
     CHECK_EQ_INT(upd_pick_arena(48 * K, 200 * K, 300 * K), 48 * K);

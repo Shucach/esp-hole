@@ -71,6 +71,11 @@ uint32_t upd_backoff_s(uint32_t fails)
     return (uint32_t)UPD_RETRY_BASE_S << shift;
 }
 
+uint32_t upd_boot_hold_s(uint32_t interrupted)
+{
+    return interrupted < 2 ? 0 : upd_backoff_s(interrupted - 1);
+}
+
 bool upd_heap_ok(size_t freeb, size_t largest)
 {
     return freeb >= UPD_TLS_MIN_FREE && largest >= UPD_TLS_MIN_BLOCK;

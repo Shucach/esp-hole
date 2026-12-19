@@ -7,6 +7,7 @@
  *   cfg                    blob  eh_settings_t (version + size checked)
  *   srcmeta                blob  per-source download metadata
  *   boots                  u32   boot counter
+ *   dbtries                u32   database writes started but never finished
  * NVS partition "rules", namespace "rules":
  *   allow / deny           newline separated rule text
  */
@@ -43,6 +44,10 @@ esp_err_t config_srcmeta_load(cfg_srcmeta_t meta[EH_MAX_SOURCES]);
 esp_err_t config_srcmeta_save(const cfg_srcmeta_t meta[EH_MAX_SOURCES]);
 
 uint32_t config_boot_count(void);
+
+/* Database writes started since the last one that ended cleanly. */
+uint32_t config_db_tries_get(void);
+esp_err_t config_db_tries_set(uint32_t n);
 
 /* Erase settings, credentials, rules and blocklist database. */
 esp_err_t config_factory_reset(void);

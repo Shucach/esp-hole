@@ -297,3 +297,9 @@ dig @$IP example.com +tcp              # TCP
 dig @$IP txt google.com +bufsize=512   # truncation → retry over TCP
 for i in $(seq 200); do dig @$IP +short +tries=1 +time=2 site$i.example.com & done; wait   # load
 ```
+
+---
+
+## 9. License
+
+EspHole is released under the [MIT License](LICENSE). Blocklists are downloaded from their authors and have their own licenses.

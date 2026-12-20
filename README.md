@@ -110,11 +110,11 @@ If the board does not enter download mode: hold BOOT, press and release RESET, r
 |---|---|---|---|
 | nvs | 0x9000 | 24 KB | settings, Wi-Fi, password hash, source metadata |
 | phy_init | 0xF000 | 4 KB | radio calibration |
-| factory | 0x10000 | 1.25 MB | firmware (~1.1 MB, 12 % free) |
-| rules | 0x150000 | 64 KB | NVS with the allow/deny rules |
-| coredump | 0x160000 | 64 KB | dump after a crash |
-| bl_a | 0x170000 | 1.28 MB | blocklist database slot A |
-| bl_b | 0x2B8000 | 1.28 MB | blocklist database slot B |
+| factory | 0x10000 | 1.13 MB | firmware (~1.04 MB, 8 % free) |
+| rules | 0x130000 | 64 KB | NVS with the allow/deny rules |
+| coredump | 0x140000 | 64 KB | dump after a crash |
+| bl_a | 0x150000 | 1.34 MB | blocklist database slot A |
+| bl_b | 0x2A8000 | 1.34 MB | blocklist database slot B |
 
 S3 (8 MB): factory 2 MB, slots of 2.9 MB each.
 
@@ -231,9 +231,9 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 | `host/` | core tests on macOS/Linux (ASan/UBSan) and `eh_server`, the same core running as a DNS server on a PC |
 | `tools/` | test runner, static checks, on-device test script |
 
-**Blocklist database (bldb).** Domains are stored as "reversed" keys (`ads.example.com` → `com.example.ads`, a wildcard has a trailing dot), sorted and front-coded in blocks of 64 keys. A lookup is a binary search over the block index plus linear decoding of one block, straight from memory-mapped flash, with **0 bytes of RAM** used for the database. Building: keys are collected in a RAM arena (up to 64 KB, sized to the free memory), sorted and written as sorted runs to the inactive slot; after the commit (the header with the CRC is written last) the database is already usable, and then a k-way merge into the other slot compacts it (StevenBlack: 1.13 MB of runs → 820 KB). Flash is written only when the lists have really changed.
+**Blocklist database (bldb).** Domains are stored as "reversed" keys (`ads.example.com` → `com.example.ads`, a wildcard has a trailing dot), sorted and stored in blocks of 64 keys: each key only as the difference to the previous one, in a static prefix code (≈ 5–7 bytes per domain instead of ≈ 20). A lookup is a binary search over the block index plus linear decoding of one block, straight from memory-mapped flash, with **0 bytes of RAM** used for the database. Building: keys are collected in a RAM arena (up to 64 KB, sized to the free memory), sorted and written as sorted runs to the inactive slot; after the commit (the header with the CRC is written last) the database is already usable, and then a k-way merge into the other slot compacts it (StevenBlack: 630 KB of runs → 440 KB). Flash is written only when the lists have really changed.
 
-**Capacity (C3, 1.28 MB slot):** the limit is the runs phase (≈ 12 bytes/domain); depending on the list this gives ≈ 75–105 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). StevenBlack unified (~92 thousand) fits; large sets (OISD full, HaGeZi Pro) fit only on the S3 profile (2.9 MB slot, ≈ 240 thousand). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
+**Capacity (C3, 1.34 MB slot):** the limit is the runs phase (≈ 7–8 bytes/domain); depending on the list this gives ≈ 165–195 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). Measured with the real lists: StevenBlack unified (~92 thousand) takes 45 % of the slot, HaGeZi Light 49 %, HaGeZi Multi Normal (~180 thousand) 92 %; OISD big and HaGeZi Pro (more than 215 thousand) fit only on the S3 profile (2.9 MB slot). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
 
 **Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~22 KB of heap stays free (measured, also with the user rules filled up). With many user rules the update falls back to the smallest arena (22 KB) and a smaller reserve; if even that does not fit, the update ends with "not enough RAM: N KB short" and the previous database stays active.
 
@@ -242,6 +242,7 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 ## 7. Limitations
 
 - IPv4 transport (AAAA records are served; listening on IPv6 is not supported).
+- Wi-Fi: WPA2/WPA3-Personal or open networks; enterprise networks (802.1X) are not supported.
 - No DoH/DoT to the upstream (classic DNS on port 53). Clients with their own DoH/DoT (Chrome "Secure DNS" with a manually chosen provider, Android Private DNS, VPN) bypass any DNS filter; this has to be turned off on the devices or blocked on the router.
 - Regular expressions and cosmetic Adblock rules are ignored (cosmetic rules have no meaning at the DNS level).
 - Log time in the UI is valid after NTP synchronization; before that it is counted from start-up.

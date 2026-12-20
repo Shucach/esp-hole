@@ -2,13 +2,13 @@
 
 _Update after every work session: date, what changed, what was verified, numbers._
 
-## Current state (2026-12-18)
+## Current state (2026-12-20)
 
 Full firmware feature set implemented for the C3 base profile; S3 profile compiles from the same code. **Runs on the ESP32-C3 SuperMini**: Wi-Fi client mode, SNTP and the full HTTPS list update (StevenBlack, 91,974 domains) work. DNS over the LAN not tested yet.
 
 ### Verified
-- C3 build: app 0x11A990 of 0x140000 (12 % free); DRAM static ~125 KB of 321 KB. No warnings.
-- S3 build: app 0x10B160 of 0x200000 (48 % free).
+- C3 build: app 0x10A4E0 of 0x120000 (8 % free); DRAM static ~125 KB of 321 KB. No warnings.
+- S3 build: app 0xFDDB0 of 0x200000 (50 % free).
 - `tools/run_tests.sh`: all green.
   - Host tests: 4184 checks with the real StevenBlack list, 0 failures (ASan/UBSan). Covers every eh_core module incl. dns_engine end-to-end over sockets with scripted fake upstreams, gravity A/B with flash fault injection, qlog, and all of eh_app. Real list: 91,974 domains, all found, no false positives; 200k-iteration fuzz.
   - Coverage (eh_core + eh_app): lines 95.6 %, functions 100 %, branches 82.8 % (lowest: dns_engine branches 78 %, settings/settings_json branches ~70 %).
@@ -27,21 +27,20 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
 
 ### Not verified yet (needs the ESP32-C3 SuperMini)
 - Wi-Fi stability at default TX 8.5 dBm; setup AP + captive portal; static IP ARP probe.
-- DNS latency over the LAN during a list update (cache suspended ~40 s, then flash compaction ~14 s).
 - Update with several sources on the device (arena detach/attach between sources is host-tested only).
 - Web UI in a real browser (layout, CSP) — logic is covered by jsdom tests, rendering/CSP is not.
 - ESP glue in main/ (NVS, httpd, Wi-Fi, TLS, console): only compiled; checked by `tools/device_test.py` once a board is flashed.
 - Reboot during build (A/B fallback), offline behaviour, BOOT button, LED patterns, coredump/diag page.
 - Long-run memory stability.
-- Stack headroom after a list update / under DNS load (dns_tcp 1340 B and IDLE 1244 B are the smallest after boot).
 
 ## Known risks / limits
-- C3 capacity depends on the list, the RUNS phase is the limit (measured 2026-12-19 with the host builder, 0x148000 slot, 25 KB arena): StevenBlack 91,974 = 86 % of the slot, HaGeZi Light 91,845 = 95 %, OISD small 69,408 = 68 %; StevenBlack + a second list stops at 104-106k keys (duplicates between lists count); AdGuard DNS filter alone stops at 75k, HaGeZi Multi/Pro at 87-88k (do not fit). S3 slot: HaGeZi Pro 236,690 = 99 %, AdGuard does not fit. Bigger lists → S3.
+- C3 capacity depends on the list, the RUNS phase is the limit (format v3, 0x158000 slot, host builder, 22-32 KB arena, 2026-12-20): StevenBlack 91,974 = 45 % of the slot, HaGeZi Light 92,880 = 49 %, OISD small 68,909 = 40 %, HaGeZi Multi 179,507 = 92 %; OISD big stops at 193k and HaGeZi Pro at 200k keys (do not fit). Bigger lists → S3.
 - UDP bursts on the C3: 30 simultaneous queries lose ~10 % even for cached/blocked names (cause not analysed, probably RX queue/Wi-Fi buffers); clients retransmit.
-- Sort arena shrinks when heap is low; below `UPD_MIN_ARENA` (22 KB = 98 runs for StevenBlack, limit 128) the update is refused before downloading. With user rules filled up (12 KB) the C3 has 69 KB free after the handshake, the minimum is 60 KB.
+- Sort arena shrinks when heap is low; below `UPD_MIN_ARENA` (22 KB = 98 runs for StevenBlack, 195 for HaGeZi Multi, limit 224) the update is refused before downloading. With user rules filled up (12 KB) the C3 has 69 KB free after the handshake, the minimum is 60 KB.
 - httpd is a single task: a stalled client can keep the web UI waiting for up to 5 s per connection (`CLIENT_WAIT_MS` in web.c), so several of them still slow it down. DNS is not affected.
-- Automatic update at a local hour (default 03:00, `update_hour`), see `upd_next_due`. The actual unattended 03:00 run has not been observed on the device yet (schedule verified via console `status`).
-- App partition only 12 % free on C3.
+- Automatic update at a local hour (default 03:00, `update_hour`), see `upd_next_due`. The actual unattended 03:00 run has not been observed on the device yet (schedule verified via console `status`); after the first field trial there was no trace of a check on 2026-12-20 03:00, see History.
+- App partition only 8 % free on C3 (0x10A4E0 of 0x120000).
+- Blocklist lookup on the C3 (bare benchmark, no Wi-Fi, StevenBlack, v2 → v3): merged 59 → 122 us (max 0.38 ms); while the database is still in runs a miss takes 4.6 → 12.4 ms (max 17 ms), but that phase is shorter (compaction 15.1 → 7.2 s). HaGeZi Multi: merged 166 us, in runs 23 ms (max 34 ms) for 18.7 s.
 - httpd: 28 of 32 URI handlers used; `LWIP_MAX_SOCKETS` 20 (estimated use ~13).
 - Settings format changes reset non-Wi-Fi settings to defaults (no migration code yet; nothing released).
 - No firmware OTA (4 MB flash has no room for two app slots + two DB slots); updates via USB.
@@ -83,3 +82,24 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
   Measured on the C3 with 501 rules (12,269 bytes): old firmware 62,036 B free after the handshake -> arena 10.8 KB, refused; new 69,340 B -> arena 22.5 KB, updated, lowest free heap 21.8 KB (24.2 KB without rules, arena 32 KB). 24 rule saves at the limit ok. All upstreams unreachable: SERVFAIL over TCP after 6.0 s. `tools/device_test.py` without password 30/30. No reset in 100 nested JSON bodies + 20 s of trickling. Stack headroom after that: dns_tcp 1496, dns_udp 3868, httpd 3820, tiT 1560, sys_evt 752.
   Not checked on the device: the pages and API calls behind the login (no admin password), import with too many rules, a failed NVS save, S3 hardware.
 - 2026-12-19 (web UI stall): a client that did not finish its request (body never sent, or body/headers trickled) blocked the web UI until it disconnected, no login needed. Now every connection has a waiting budget of 5 s (`net_recv_budget` in `eh_app/netutil.c`, hooked in with `httpd_sess_set_recv_override`; refilled by a tenth of the idle time). Host 7089 checks, `tools/run_tests.sh` green; C3 0x11CD10 (11 % free), S3 0x10E2F0. Flashed: the three new checks of `tools/device_test.py` time out on the previous firmware and pass on this one (33/33 without password), httpd stack headroom 3824, 98 KB heap free.
+- 2026-12-20 (pre-release check after the first field trial; firmware unchanged, flash contents identical to the build of 3fb1f31):
+  - Trial history from NVS: last list check 2026-12-19 12:03 (304) in boot #27, then boot #28 at an unknown time for an unknown reason, then #29 = plugged into the Mac 2026-12-20 19:16. No core dump. No list check at 2026-12-20 03:00: the user confirmed: the socket has no power at night and the restarts were manual, so no fault.
+  - **Gap**: nothing about a run survives a reset except `boots`, `dbtries`, `srcmeta` and a core dump. The reset reason is only known for the current boot, and `esp_restart()` (DNS stall, offline 1 h, web/console reboot) leaves no reason. An update refused by `upd_heap_ok` is not stored either.
+  - Measured on the C3, list update under DNS load (678 queries, 3 kinds in turn): 0 lost, 0 errors, 0 unblocked. Median / p95 ms: cached 7.5/14 idle -> 29/94 during the update, blocked 7.4/16 -> 11/42, uncached 33/46 -> 41/106; worst 255. 3 forced updates in one boot: 60-67 s each, lowest free heap 31.2 KB, largest block after each 41/53/53 KB (no growing fragmentation). Stack headroom afterwards: sys_evt 848, IDLE 1228, console_repl 1244, dns_tcp 1488.
+  - Bursts from one client without retransmission (5 runs each): 10 and 20 -> all answered, 30 -> 149/150, 50 -> 209/250. `device_test.py --burst 100` 95/100, the only failure of 34 checks (no password).
+  - A rule saved to the `rules` partition that held foreign firmware data survives a reboot.
+  - `tools/run_tests.sh` green with the real list: 9004 host checks, 14 UI tests, C3 and S3 builds.
+  - Found, not fixed: without a password `device_test.py` prints "no blocklist database on the device yet" although there is one (it only knows from `/api/status`); PROJECT_VER has been "1.0.0" in every development build, so builds cannot be told apart; no LICENSE file; README says 12 % free (11 %).
+  - Not checked: API and pages behind the login (no admin password), unattended nightly run, runs longer than a day.
+- 2026-12-20 (more room for the blocklist; flashed and measured on the C3):
+  - bldb format v3: static order-1 prefix codes for the key suffixes, StevenBlack 1,156,872 → 630,444 B in runs and 820,300 → 442,656 B merged. The old database is rejected after flashing: nothing is blocked until the first list download (Wi-Fi + time + ~1 min).
+  - Merge with a heap instead of a linear scan; cursors sized by the longest key of the run (StevenBlack ~14 KB instead of ~28 KB, HaGeZi Multi up to 27 KB in total). `BLDB_MAX_RUNS` 128 → 224.
+  - Firmware trimmed by 84 KB, `partitions_4mb.csv`: factory 0x120000, rules and coredump moved, slots 0x158000. Stored rules are lost with the move (Wi-Fi, password and settings stay in `nvs`).
+  - Tests: 23679 host checks (new `test_codes`, `test_format`), full `tools/run_tests.sh` green, `device_test.py` against `eh_server` with HaGeZi Multi 24/24. S3 0xFDDB0.
+  - On the board, clean link (RSSI -54), old → new firmware, median/p95 ms: idle cached 7.5/14.1 → 7.8/13.0, blocked 7.4/15.7 → 7.1/14.2, uncached 32.9/46.0 → 34.0/40.8; during a forced update cached 28.7/93.5 → 29.3/72.4, blocked 10.7/42.2 → 10.6/40.5, uncached 41.3/106 → 38.2/127. Nothing lost or unblocked; one answer took 1.6 s (cause not analysed, probably an upstream retry). Update 67 → 42 s, compaction ~16 → 8 s.
+  - Lowest free heap over 2 forced updates 26,360 B (old firmware 31,172 B over 3): the sort arena now gets up to 40 KB. TLS download with the trimmed mbedTLS and the WPA join work; database valid after a reboot.
+  - `device_test.py` without a password 34/34 with bursts of 20 and 50; burst of 100: 99 answered (old firmware 95).
+  - At RSSI -65..-70 with TX 8.5 dBm both firmwares lost 17-60 % of the pings in phases, a neighbouring ESP none: place the board closer to the router.
+  - `device_test.py` with the password: 70/70 (every API endpoint, burst of 50).
+  - HaGeZi Multi downloaded on the board: 179,507 domains, 79 s in total (download 54 s, compaction 25 s), 1222 of 1376 KB, lowest free heap 35.6 KB, no query lost in 735 (uncached median/p95 49.5/175 ms meanwhile). Then back to StevenBlack.
+  - Not verified: the pages in a real browser against the board, the unattended 03:00 update. Released as v1.0.0.

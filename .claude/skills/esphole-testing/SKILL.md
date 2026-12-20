@@ -29,16 +29,16 @@ EH_HOSTS=$SCRATCH/dl/hosts tools/run_tests.sh      # + real StevenBlack list tes
 
 Needs `dangerouslyDisableSandbox: true` (the host tests bind fake DNS servers on 127.0.0.1, the builds need the IDF toolchain). Logs: `host/build/test-logs/*.log`; a failed step prints its log tail.
 
-Last known results (2026-12-19): host **7089 checks** without the real list, 0 failures; API contract 13 endpoints / 171 members; web UI 14 tests; (2026-12-18) coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
+Last known results (2026-12-20): host **23679 checks** with the real list, 0 failures; API contract 13 endpoints / 171 members; web UI 14 tests; (2026-12-18) coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
 
-StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATCH/dl/hosts https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts`. Reference: 2.77 MB, 91,974 valid, 0 invalid, 6,834 ignored; runs ≈ 1.13 MB (45 runs, 64 KB arena); merged ≈ 820 KB.
+StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATCH/dl/hosts https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts`. Reference: 2.77 MB, 91,974 valid, 0 invalid, 6,834 ignored; runs ≈ 615 KB (45 runs, 48 KB arena); merged ≈ 443 KB.
 
 ## 2. What tests what
 
 | Changed code | Add / extend tests in | Notes |
 |---|---|---|
 | `eh_core/domain.c` | `host/test_domain.c`, `test_edges.c` | parser formats, normalisation; '-' at label edges is accepted on purpose |
-| `eh_core/bldb.c` | `test_bldb.c` (format, corruption, real list), `test_edges.c` (IO faults, open errors, compaction errors) | |
+| `eh_core/bldb.c` | `test_bldb.c` (format, key codes with arbitrary keys in `test_codes`, versions/run limit/damage in `test_format`, real list), `test_edges.c` (IO faults, open errors, compaction errors) | |
 | `eh_core/dns_msg.c` | `test_dns.c`, `test_edges.c`, fuzz in `test_dns.c` | builders/parsers, capacity limits, OPT handling |
 | `eh_core/rules.c`, `dns_cache.c` | `test_dns.c`, `test_edges.c` | precedence, export, limits; cache flags/classes/stale |
 | `eh_core/gravity.c` | `test_gravity.c` | A/B slots, build/abort/full/runs, reboot recovery, corruption fallback, concurrent readers, fault injection |

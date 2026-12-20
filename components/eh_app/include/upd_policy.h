@@ -39,7 +39,7 @@ extern "C" {
  * queued packets and ~20 KB for everything else. */
 #define UPD_STREAM_RESERVE_MIN (38 * 1024)
 /* Smaller arenas give more than BLDB_MAX_RUNS runs for a list that fills a C3
- * slot (~105k domains), i.e. the build would fail after the download. */
+ * slot (~195k domains), i.e. the build would fail after the download. */
 #define UPD_MIN_ARENA (22 * 1024)
 
 uint32_t upd_url_hash(const char *url); /* never 0 */

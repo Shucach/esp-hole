@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bldb_code.h"
 #include "plat.h"
 
 static const char *TAG = "bldb";
@@ -34,19 +35,84 @@ static inline uint32_t rd32(const uint8_t *p)
     return v;
 }
 
-/* Entry header of a non-first key in a block:
- *   one byte  (shared << 4 | suffix_len)   when both < 16 (and not 0xFF)
- *   0xFF, shared, suffix_len               otherwise */
-static inline const uint8_t *dec_hdr(const uint8_t *p, uint8_t *shared, uint8_t *slen)
+/* ------------------------------------------------------------------------
+ * Key coding (static tables in bldb_code.h)
+ * ------------------------------------------------------------------------ */
+
+/* Character -> symbol, 0 for characters that cannot be in a key. */
+static inline uint8_t char_sym(uint8_t c)
 {
-    if (p[0] != 0xFF) {
-        *shared = p[0] >> 4;
-        *slen = p[0] & 15;
-        return p + 1;
+    if (c >= 'a' && c <= 'z') {
+        return (uint8_t)(c - 'a' + 14);
     }
-    *shared = p[1];
-    *slen = p[2];
-    return p + 3;
+    if (c >= '0' && c <= '9') {
+        return (uint8_t)(c - '0' + 3);
+    }
+    return c == '-' ? 1 : c == '.' ? 2 : c == '_' ? 13 : 0;
+}
+
+typedef struct {
+    const uint8_t *p;
+    uint32_t acc;
+    uint32_t n; /* valid low bits of acc */
+} bits_t;
+
+/* The next CODE_MAXLEN bits.  Reads up to 3 bytes past the last code; the
+ * block index follows the codes, so that stays inside the slot. */
+static inline __attribute__((always_inline)) uint32_t bits_peek(bits_t *b)
+{
+    if (b->n < CODE_MAXLEN) {
+        b->acc = b->acc << 16 | (uint32_t)b->p[0] << 8 | b->p[1];
+        b->p += 2;
+        b->n += 16;
+    }
+    return (b->acc >> (b->n - CODE_MAXLEN)) & ((1u << CODE_MAXLEN) - 1);
+}
+
+static inline __attribute__((always_inline)) uint32_t dec_sym(bits_t *b, const code_dec_t *t, const uint8_t *order)
+{
+    uint32_t v = bits_peek(b);
+    uint32_t e = t->fast[v >> (CODE_MAXLEN - CODE_FAST)];
+    if (e) {
+        b->n -= e & 15;
+        return e >> 4;
+    }
+    uint32_t i = 0;
+    while (v >= t->limit[i]) { /* ends: the last limit is above any v */
+        i++;
+    }
+    uint32_t len = CODE_FAST + 1 + i;
+    b->n -= len;
+    return order[(int32_t)(v >> (CODE_MAXLEN - len)) + t->base[i]];
+}
+
+/*
+ * Decode the next key of a block over `key`, which holds the previous one.
+ * false: corrupt data or longer than cap (CRC-checked data never gets there).
+ */
+static bool dec_key(bits_t *bits, uint8_t *key, size_t *len, size_t cap, size_t *shared)
+{
+    bits_t b = *bits; /* local copy: stays in registers in the loop below */
+    size_t s = dec_sym(&b, &k_shared_dec, k_shared_order);
+    if (s == CODE_NSHARED - 1) {
+        s = bits_peek(&b) >> (CODE_MAXLEN - 8);
+        b.n -= 8;
+    }
+    if (s > *len) {
+        return false;
+    }
+    size_t n = s;
+    uint32_t ctx = s ? char_sym(key[s - 1]) : 0;
+    while ((ctx = dec_sym(&b, &k_char_dec[ctx], k_char_order[ctx])) != 0) {
+        if (n >= cap) {
+            return false;
+        }
+        key[n++] = (uint8_t)k_code_chars[ctx];
+    }
+    *bits = b;
+    *len = n;
+    *shared = s;
+    return true;
 }
 
 static inline int keycmp(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen)
@@ -91,6 +157,7 @@ int bldb_open(const uint8_t *base, uint32_t slot_size, bool verify_data, bldb_vi
         const bldb_run_t *run = &h->runs[r];
         uint32_t expect_blocks = (run->nkeys + BLDB_BLOCK_KEYS - 1) / BLDB_BLOCK_KEYS;
         if (run->nkeys == 0 || run->nblocks != expect_blocks || run->index_off < SECTOR || (run->index_off & 3) ||
+            run->max_key == 0 || run->max_key > 255 ||
             run->index_off + run->nblocks * 4ull > h->data_end) {
             return BLDB_ERR_CORRUPT;
         }
@@ -161,21 +228,31 @@ static bool run_contains(const uint8_t *base, const bldb_run_t *run, const uint8
     uint8_t cur[256];
     size_t clen = p[0];
     memcpy(cur, p + 1, clen);
-    p += 1 + clen;
+    bits_t b = {.p = p + 1 + clen};
+    /* Every key before the searched one is smaller and shares its first `same`
+     * characters with it, so the shared length alone often decides. */
+    size_t same = 0;
+    while (same < clen && same < len && cur[same] == key[same]) {
+        same++;
+    }
     for (uint32_t i = 1; i < nkeys; i++) {
-        uint8_t shared, slen;
-        p = dec_hdr(p, &shared, &slen);
-        if (shared > clen) {
-            return false; /* corrupt; CRC-checked data never gets here */
+        size_t shared;
+        if (!dec_key(&b, cur, &clen, 255, &shared)) {
+            return false;
         }
-        memcpy(cur + shared, p, slen);
-        clen = (size_t)shared + slen;
-        p += slen;
-        int c = keycmp(cur, clen, key, len);
-        if (c == 0) {
-            return true;
+        if (shared > same) {
+            continue; /* differs where the previous key did */
         }
-        if (c > 0) {
+        if (shared < same) {
+            return false; /* already past the searched key */
+        }
+        while (same < clen && same < len && cur[same] == key[same]) {
+            same++;
+        }
+        if (same == len) {
+            return clen == len;
+        }
+        if (same < clen && cur[same] > key[same]) {
             return false;
         }
     }
@@ -293,15 +370,54 @@ typedef struct {
     uint32_t nblocks;
     uint32_t nkeys;
     uint32_t nwild;
+    uint32_t acc;   /* bits not written yet: the low nbits (< 8 between keys) */
+    uint32_t nbits;
     uint8_t prev[256];
     uint8_t plen;
+    uint8_t maxlen;
 } enc_t;
+
+/* Codes of one key.  Worst case: escaped shared length (12 + 8 bits), 255
+ * characters and the end symbol. */
+typedef struct {
+    uint32_t acc, nbits, n;
+    uint8_t buf[(20 + 256 * CODE_MAXLEN) / 8 + 2];
+} obits_t;
+
+static inline void ob_put(obits_t *o, uint32_t v, uint32_t len)
+{
+    o->acc = o->acc << len | v;
+    o->nbits += len;
+    while (o->nbits >= 8) {
+        o->nbits -= 8;
+        o->buf[o->n++] = (uint8_t)(o->acc >> o->nbits);
+    }
+}
+
+static inline void ob_code(obits_t *o, uint16_t e)
+{
+    ob_put(o, e >> 4, e & 15);
+}
+
+/* Pad the last byte of a block. */
+static int enc_align(enc_t *e)
+{
+    if (e->nbits == 0) {
+        return 0;
+    }
+    uint8_t c = (uint8_t)(e->acc << (8 - e->nbits));
+    e->nbits = 0;
+    return wr_put(e->w, &c, 1);
+}
 
 static int enc_add(enc_t *e, const uint8_t *key, uint8_t len)
 {
     if (e->nkeys % BLDB_BLOCK_KEYS == 0) {
         if (e->nblocks >= e->bcap) {
             return BLDB_ERR_NOMEM;
+        }
+        if (enc_align(e)) {
+            return e->w->err;
         }
         e->boffs[e->nblocks++] = e->w->pos;
         uint8_t l = len;
@@ -314,24 +430,34 @@ static int enc_add(enc_t *e, const uint8_t *key, uint8_t len)
         while (shared < m && key[shared] == e->prev[shared]) {
             shared++;
         }
-        uint8_t slen = (uint8_t)(len - shared);
-        uint8_t hdr[3];
-        uint32_t hl;
-        if (shared < 16 && slen < 16 && !(shared == 15 && slen == 15)) {
-            hdr[0] = (uint8_t)(shared << 4 | slen);
-            hl = 1;
+        obits_t o;
+        o.acc = e->acc;
+        o.nbits = e->nbits;
+        o.n = 0;
+        if (shared < CODE_NSHARED - 1) {
+            ob_code(&o, k_shared_enc[shared]);
         } else {
-            hdr[0] = 0xFF;
-            hdr[1] = shared;
-            hdr[2] = slen;
-            hl = 3;
+            ob_code(&o, k_shared_enc[CODE_NSHARED - 1]);
+            ob_put(&o, shared, 8);
         }
-        if (wr_put(e->w, hdr, hl) || wr_put(e->w, key + shared, slen)) {
+        uint8_t ctx = shared ? char_sym(key[shared - 1]) : 0;
+        for (uint32_t i = shared; i < len; i++) {
+            uint8_t sym = char_sym(key[i]);
+            ob_code(&o, k_char_enc[ctx][sym]);
+            ctx = sym;
+        }
+        ob_code(&o, k_char_enc[ctx][0]);
+        e->acc = o.acc;
+        e->nbits = o.nbits;
+        if (wr_put(e->w, o.buf, o.n)) {
             return e->w->err;
         }
     }
     memcpy(e->prev, key, len);
     e->plen = len;
+    if (len > e->maxlen) {
+        e->maxlen = len;
+    }
     e->nkeys++;
     if (len && key[len - 1] == '.') {
         e->nwild++;
@@ -342,13 +468,13 @@ static int enc_add(enc_t *e, const uint8_t *key, uint8_t len)
 /* Writes the block index; fills `run`. */
 static int enc_finish(enc_t *e, bldb_run_t *run)
 {
-    if (wr_align4(e->w)) {
+    if (enc_align(e) || wr_align4(e->w)) {
         return e->w->err;
     }
     run->index_off = e->w->pos;
     run->nblocks = e->nblocks;
     run->nkeys = e->nkeys;
-    run->reserved = 0;
+    run->max_key = e->maxlen;
     for (uint32_t i = 0; i < e->nblocks; i++) {
         if (wr_put(e->w, &e->boffs[i], 4)) {
             return e->w->err;
@@ -549,6 +675,11 @@ int bldb_build_add(bldb_builder_t *b, const char *key, size_t len)
     if (len == 0 || len > 255) {
         return 0;
     }
+    for (size_t i = 0; i < len; i++) {
+        if (char_sym((uint8_t)key[i]) == 0) {
+            return 0; /* not a domain key: the list parser never emits these */
+        }
+    }
     if (!b->keys) {
         return b->err = BLDB_ERR_NOMEM;
     }
@@ -641,31 +772,57 @@ int bldb_build_commit(bldb_builder_t *b, uint32_t generation, int64_t built_at)
 typedef struct {
     const uint8_t *idx;
     uint32_t nkeys;
-    uint32_t k;       /* index of the key currently in `key` */
-    const uint8_t *p; /* next encoded entry */
-    uint8_t len;
-    bool done;
-    uint8_t key[256];
+    uint32_t k;   /* index of the key currently in `key` */
+    bits_t b;     /* next encoded key */
+    size_t len;
+    uint8_t *key; /* max bytes */
+    uint32_t max;
 } cursor_t;
 
-static void cur_next(const uint8_t *base, cursor_t *c)
+/* First key of the block of c->k. */
+static bool cur_block(const uint8_t *base, cursor_t *c)
 {
-    if (c->k + 1 >= c->nkeys) {
-        c->done = true;
-        return;
+    const uint8_t *p = base + rd32(c->idx + (c->k / BLDB_BLOCK_KEYS) * 4);
+    if (p[0] > c->max) {
+        return false;
     }
-    c->k++;
+    c->len = p[0];
+    memcpy(c->key, p + 1, c->len);
+    c->b = (bits_t){.p = p + 1 + c->len};
+    return true;
+}
+
+/* Advance to the next key: 1 = ok, 0 = end of the run, -1 = corrupt. */
+static int cur_next(const uint8_t *base, cursor_t *c)
+{
+    if (++c->k >= c->nkeys) {
+        return 0;
+    }
     if (c->k % BLDB_BLOCK_KEYS == 0) {
-        c->p = base + rd32(c->idx + (c->k / BLDB_BLOCK_KEYS) * 4);
-        c->len = c->p[0];
-        memcpy(c->key, c->p + 1, c->len);
-        c->p += 1 + c->len;
-    } else {
-        uint8_t shared, slen;
-        c->p = dec_hdr(c->p, &shared, &slen);
-        memcpy(c->key + shared, c->p, slen);
-        c->len = (uint8_t)(shared + slen);
-        c->p += slen;
+        return cur_block(base, c) ? 1 : -1;
+    }
+    size_t shared;
+    return dec_key(&c->b, c->key, &c->len, c->max, &shared) ? 1 : -1;
+}
+
+/* Min-heap of cursor numbers, ordered by the current key. */
+static void heap_down(const cursor_t *cur, uint8_t *heap, uint32_t n, uint32_t i)
+{
+    for (;;) {
+        uint32_t m = i;
+        for (uint32_t c = 2 * i + 1; c <= 2 * i + 2 && c < n; c++) {
+            const cursor_t *a = &cur[heap[c]], *b = &cur[heap[m]];
+            if (keycmp(a->key, a->len, b->key, b->len) < 0) {
+                m = c;
+            }
+        }
+        if (m == i) {
+            return;
+        }
+        uint8_t t = heap[i];
+        heap[i] = heap[m];
+        heap[m] = t;
+        i = m;
     }
 }
 
@@ -673,7 +830,14 @@ int bldb_compact(const bldb_view_t *src, bldb_slot_t *dst, uint32_t generation)
 {
     const bldb_header_t *sh = src->hdr;
     uint32_t nr = sh->nruns;
-    cursor_t *cur = calloc(nr, sizeof(cursor_t));
+    /* Cursors and their key buffers, each as long as the longest key of the run */
+    size_t kbytes = 0;
+    for (uint32_t i = 0; i < nr; i++) {
+        kbytes += sh->runs[i].max_key;
+    }
+    cursor_t *cur = calloc(1, nr * sizeof(cursor_t) + kbytes);
+    uint8_t heap[BLDB_MAX_RUNS];
+    uint32_t nheap = nr;
     uint32_t bcap = sh->nkeys / BLDB_BLOCK_KEYS + 2;
     uint32_t *boffs = malloc(bcap * sizeof(uint32_t));
     writer_t *w = calloc(1, sizeof(writer_t));
@@ -683,14 +847,21 @@ int bldb_compact(const bldb_view_t *src, bldb_slot_t *dst, uint32_t generation)
         r = BLDB_ERR_NOMEM;
         goto out;
     }
+    uint8_t *kbuf = (uint8_t *)(cur + nr);
     for (uint32_t i = 0; i < nr; i++) {
         cur[i].idx = src->base + sh->runs[i].index_off;
         cur[i].nkeys = sh->runs[i].nkeys;
-        const uint8_t *p = src->base + rd32(cur[i].idx);
-        cur[i].len = p[0];
-        memcpy(cur[i].key, p + 1, p[0]);
-        cur[i].p = p + 1 + p[0];
-        cur[i].k = 0;
+        cur[i].key = kbuf;
+        cur[i].max = sh->runs[i].max_key;
+        kbuf += cur[i].max;
+        heap[i] = (uint8_t)i;
+        if (!cur_block(src->base, &cur[i])) {
+            r = BLDB_ERR_CORRUPT;
+            goto out;
+        }
+    }
+    for (uint32_t i = nr / 2; i-- > 0;) {
+        heap_down(cur, heap, nheap, i);
     }
     if (bldb_invalidate(dst) != 0) {
         r = BLDB_ERR_IO;
@@ -703,26 +874,25 @@ int bldb_compact(const bldb_view_t *src, bldb_slot_t *dst, uint32_t generation)
     uint8_t last[256];
     int lastlen = -1;
     uint32_t iter = 0;
-    for (;;) {
-        int m = -1;
-        for (uint32_t i = 0; i < nr; i++) {
-            if (!cur[i].done && (m < 0 || keycmp(cur[i].key, cur[i].len, cur[m].key, cur[m].len) < 0)) {
-                m = (int)i;
-            }
-        }
-        if (m < 0) {
-            break;
-        }
-        cursor_t *c = &cur[m];
+    while (nheap) {
+        cursor_t *c = &cur[heap[0]];
         if (lastlen < 0 || keycmp(last, (size_t)lastlen, c->key, c->len) != 0) {
-            r = enc_add(&e, c->key, c->len);
+            r = enc_add(&e, c->key, (uint8_t)c->len);
             if (r) {
                 goto out;
             }
             memcpy(last, c->key, c->len);
-            lastlen = c->len;
+            lastlen = (int)c->len;
         }
-        cur_next(src->base, c);
+        int more = cur_next(src->base, c);
+        if (more < 0) {
+            r = BLDB_ERR_CORRUPT;
+            goto out;
+        }
+        if (more == 0) {
+            heap[0] = heap[--nheap];
+        }
+        heap_down(cur, heap, nheap, 0);
         if ((++iter & 1023) == 0) {
             plat_wdt_feed();
             plat_yield();

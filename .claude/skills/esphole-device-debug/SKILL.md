@@ -39,8 +39,8 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
   - `connect/TLS failed: ESP_ERR_...` → heap too low (check `heap.largest` > ~40 KB) or DNS resolution failing (the device resolves list hosts via its own upstreams).
   - `not enough free RAM …` → look at the `updater: after TLS handshake` line (free, largest block, arena; needs ≥ 22 KB arena, i.e. ≥ 60 KB free; `not enough RAM: N KB short` gives the gap and the RAM used by user rules) and `lowest free heap during download`. `alloc(16749 bytes) failed` = no room for a TLS record.
   - `too many runs` → list too large for the arena/slot; use S3.
-  - Opening the serial port resets the C3 (`rst:0x15 USB_UART_CHIP_RESET`): keep one connection open for a whole measurement.
-  - `database capacity exceeded` → lists too big for the slot (C3 ≈ 105k domains).
+  - Opening the serial port with pyserial resets the C3 (`rst:0x15 USB_UART_CHIP_RESET`, it drops DTR before RTS). To read a running board without a reset use `os.open(port, O_RDWR|O_NOCTTY|O_NONBLOCK)` + termios raw mode with `HUPCL` cleared and do not touch DTR/RTS (verified 2026-12-20: uptime kept over several opens).
+  - `database capacity exceeded` → lists too big for the slot (C3 ≈ 165-195k domains, depends on the list).
   - `list shrank ...` / `too many invalid lines` → protection triggered; check the source URL.
   The previous database always stays active on failure.
 - **`updater: N database writes in a row were interrupted by a reset or power loss`**: automatic writes are held back 15 min .. 4 h (NVS `dbtries`, cleared by the next write that ends cleanly; a manual update ignores the hold). Find out why the board resets during updates: reset reason in the banner, power supply (no QC/multi-port chargers that power-cycle their outputs), coredump.
@@ -62,6 +62,10 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
 ## Turning a device bug into a test
 
 Once the cause is found, reproduce it on the host before fixing (esphole-testing §0): DNS/upstream behaviour → `host/test_engine.c` (fake-upstream prefix), flash/A-B → `test_gravity.c` with `slot_mem_faults`, settings/auth/updater/button decisions → `test_app.c`, API/UI → `web/test/`. Only ESP-glue bugs (Wi-Fi, NVS, TLS heap) stay device-only — add a check to `tools/device_test.py` if it can be observed over the network.
+
+## History after the fact (board was used elsewhere)
+
+RAM state (query log, counters, uptime) is lost with power; read `status`, `tasks`, `log 50` first, without a reset. Flash keeps more: `esptool read_flash 0x9000 0x6000` (resets the board, read only). NVS is a log, so erased entries still show old values of `boots`, `dbtries` and `srcmeta` (`checked_at`, `error`) in write order. The dump contains the Wi-Fi password and the admin hash: never print those keys, delete the dump afterwards. The Mac side of the timeline: `log show --predicate 'process == "kernel" AND eventMessage CONTAINS "USB JTAG"'` gives the plug/unplug times.
 
 ## Recording measurements
 

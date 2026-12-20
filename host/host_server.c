@@ -32,8 +32,8 @@ int main(int argc, char **argv)
     int port = atoi(argv[1]);
     int secs = atoi(argv[3]);
     static bldb_slot_t a, b;
-    slot_mem_init(&a, "A", 0x148000);
-    slot_mem_init(&b, "B", 0x148000);
+    slot_mem_init(&a, "A", 0x158000);
+    slot_mem_init(&b, "B", 0x158000);
     gravity_init(&a, &b);
     rules_init();
     cache_init();

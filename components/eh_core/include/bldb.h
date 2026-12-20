@@ -11,8 +11,13 @@
  * front-coded in blocks of up to BLDB_BLOCK_KEYS keys:
  *
  *   first key : [len u8][len bytes]
- *   next keys : [hdr][suffix bytes], hdr = (shared<<4 | suffix_len) if both
- *               < 16, else 0xFF shared suffix_len
+ *   next keys : one bit stream (MSB first, padded to a byte at the block end);
+ *               per key the length of the prefix shared with the previous key,
+ *               the other characters and an end symbol
+ *
+ * Both are static prefix codes (bldb_code.h, made by tools/gen_bldb_code.py).
+ * The code of a character depends on the one before it, which takes about 3.5
+ * bits instead of 8.  Keys may only contain [a-z0-9-_.].
  *
  * Lookups binary-search the block index (comparing the full first key of a
  * block) and then scan one block.  Matching is always on the complete key, so
@@ -39,9 +44,9 @@ extern "C" {
 #endif
 
 #define BLDB_MAGIC        0x42444845u /* "EHDB" */
-#define BLDB_VERSION      2u
+#define BLDB_VERSION      3u
 #define BLDB_HDR_SECTOR   4096u
-#define BLDB_MAX_RUNS     128
+#define BLDB_MAX_RUNS     224 /* header must fit one sector; numbers fit uint8_t */
 #define BLDB_BLOCK_KEYS   64
 #define BLDB_MAX_SOURCES  8
 
@@ -51,7 +56,7 @@ typedef struct {
     uint32_t index_off; /* slot offset of uint32 block offsets */
     uint32_t nblocks;
     uint32_t nkeys;
-    uint32_t reserved;
+    uint32_t max_key;   /* length of the longest key */
 } bldb_run_t;
 
 typedef struct {
@@ -140,7 +145,8 @@ bldb_builder_t *bldb_build_begin(bldb_slot_t *slot, size_t arena_bytes, int *err
  * none).  Lets the caller use the RAM for something else between lists.
  * After BLDB_ERR_NOMEM from the allocation the call can be repeated. */
 int bldb_build_set_arena(bldb_builder_t *b, size_t arena_bytes);
-/* Add a key (already in key form, <= 254 bytes). */
+/* Add a key (already in key form, <= 254 bytes).  Anything that cannot be a
+ * domain key (empty, too long, other characters) is ignored. */
 int bldb_build_add(bldb_builder_t *b, const char *key, size_t len);
 /* Per-source bookkeeping stored in the header. */
 void bldb_build_set_source(bldb_builder_t *b, int idx, const char *name, uint32_t valid, uint32_t invalid);

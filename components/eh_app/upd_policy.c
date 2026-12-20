@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "catalog.h"
 #include "plat.h"
 
 uint32_t upd_url_hash(const char *url)
@@ -71,6 +72,11 @@ uint32_t upd_backoff_s(uint32_t fails)
     return (uint32_t)UPD_RETRY_BASE_S << shift;
 }
 
+uint32_t upd_retry_s(uint32_t fails, bool full)
+{
+    return full ? UPD_RETRY_FULL_S : upd_backoff_s(fails);
+}
+
 uint32_t upd_boot_hold_s(uint32_t interrupted)
 {
     return interrupted < 2 ? 0 : upd_backoff_s(interrupted - 1);
@@ -120,6 +126,121 @@ void upd_no_ram_msg(char *err, size_t errlen, size_t largest, size_t freeb, size
     } else {
         snprintf(err, errlen, "not enough RAM to build the database: %u KB short", kb);
     }
+}
+
+#define MIN_BYTES_PER_DOMAIN 5 /* exact names, many per registered domain */
+
+uint32_t upd_fit_kb(uint32_t capacity)
+{
+    return (uint32_t)((uint64_t)capacity * UPD_FIT_PERCENT / 100 / 1024);
+}
+
+uint32_t upd_source_kb(const cfg_source_t *src, const cfg_srcmeta_t meta[EH_MAX_SOURCES])
+{
+    uint32_t valid = 0, hash = upd_url_hash(src->url);
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        if (meta[i].url_hash == hash && meta[i].updated_at) {
+            valid = meta[i].valid;
+        }
+    }
+    const catalog_entry_t *c = catalog_find(src->url);
+    if (c) {
+        return valid ? (uint32_t)(((uint64_t)c->kb * valid + c->domains - 1) / c->domains) : c->kb;
+    }
+    return (uint32_t)(((uint64_t)valid * MIN_BYTES_PER_DOMAIN + 1023) / 1024);
+}
+
+bool upd_fits(const cfg_source_t src[EH_MAX_SOURCES], const cfg_srcmeta_t meta[EH_MAX_SOURCES], uint32_t capacity,
+              char *err, size_t errlen)
+{
+    uint32_t sum = 0, limit = upd_fit_kb(capacity);
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        if (src[i].enabled) {
+            sum += upd_source_kb(&src[i], meta);
+        }
+    }
+    if (sum > limit) {
+        snprintf(err, errlen, "not saved: the selected lists need about %u KB, the database holds %u KB. "
+                 "Switch some lists off", (unsigned)sum, (unsigned)limit);
+        return false;
+    }
+    return true;
+}
+
+bool upd_needs_trial(const cfg_source_t old_src[EH_MAX_SOURCES], const cfg_source_t new_src[EH_MAX_SOURCES])
+{
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        const cfg_source_t *n = &new_src[i];
+        int same = 0, want = 0; /* counted: the same list twice takes twice the space */
+        if (!n->enabled) {
+            continue;
+        }
+        for (int k = 0; k < EH_MAX_SOURCES; k++) {
+            const cfg_source_t *o = &old_src[k], *m = &new_src[k];
+            same += o->enabled && o->format == n->format && o->wildcard == n->wildcard && !strcmp(o->url, n->url);
+            want += m->enabled && m->format == n->format && m->wildcard == n->wildcard && !strcmp(m->url, n->url);
+        }
+        if (want > same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool upd_drop_source(const cfg_source_t src[EH_MAX_SOURCES], bool db_valid)
+{
+    int n = 0;
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        n += src[i].enabled != 0;
+    }
+    return !db_valid && n > 1;
+}
+
+bool upd_alert_step(upd_alert_t *a, upd_event_t ev, const char *list, int64_t now)
+{
+    switch (ev) {
+    case UPD_EV_OK:
+        if (a->kind != UPD_ALERT_FULL) {
+            return false;
+        }
+        memset(a, 0, sizeof(*a));
+        return true;
+    case UPD_EV_SEEN:
+        if (a->kind != UPD_ALERT_DROPPED) {
+            return false;
+        }
+        memset(a, 0, sizeof(*a));
+        return true;
+    case UPD_EV_FULL:
+        if (a->kind == UPD_ALERT_FULL) {
+            if (strcmp(a->list, list) == 0) {
+                return false;
+            }
+        } else {
+            a->since = now;
+        }
+        a->kind = UPD_ALERT_FULL;
+        snprintf(a->list, sizeof(a->list), "%s", list);
+        return true;
+    case UPD_EV_DROPPED: {
+        if (a->kind != UPD_ALERT_DROPPED) {
+            memset(a, 0, sizeof(*a));
+            a->kind = UPD_ALERT_DROPPED;
+            a->since = now;
+        }
+        size_t n = strlen(a->list);
+        if (n + strlen(list) + 2 < sizeof(a->list)) {
+            snprintf(a->list + n, sizeof(a->list) - n, "%s%s", n ? ", " : "", list);
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+const char *upd_alert_name(uint8_t kind)
+{
+    return kind == UPD_ALERT_FULL ? "full" : kind == UPD_ALERT_DROPPED ? "dropped" : "none";
 }
 
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid)

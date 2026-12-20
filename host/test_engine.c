@@ -42,6 +42,7 @@
 #define LO htonl(INADDR_LOOPBACK)
 
 void dns_engine_test_client_ip(uint32_t ip); /* host-only hook */
+int dns_engine_test_udp_queue(void);         /* host-only hook */
 
 /* ---- fake upstream ------------------------------------------------------ */
 
@@ -1029,6 +1030,36 @@ static void t_malformed_and_limits(void)
     CHECK(dns_rd16(r + 2) & DNS_F_TC);
     CHECK_EQ_INT(dns_ancount(r), 0);
     CHECK_EQ_INT(dns_rd16(r + 4), 1);
+
+    /* bounded receive queue: a flood of big junk packets is dropped on
+     * arrival, real queries asked meanwhile and afterwards are answered */
+    CHECK(dns_engine_test_udp_queue() >= EH_DNS_UDP_QUEUE_KB * 1024);
+    {
+        int f = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(s_port), .sin_addr.s_addr = LO};
+        uint8_t junk[1400];
+        memset(junk, 0xA5, sizeof(junk));
+        int answered = 0;
+        for (int round = 0; round < 10; round++) {
+            for (int i = 0; i < 100; i++) {
+                sendto(f, junk, sizeof(junk), 0, (struct sockaddr *)&to, sizeof(to));
+            }
+            uint8_t q[64];
+            uint16_t id = ++s_id;
+            size_t ql = mk_query(q, id, "flood.fwd.test", DNS_T_A, false, 0);
+            for (int k = 0; k < 3; k++) { /* like a client: a few tries */
+                size_t m = xchg_raw(q, ql, r, sizeof(r), 500);
+                if (m >= 12 && dns_rd16(r) == id) {
+                    answered++;
+                    break;
+                }
+            }
+        }
+        close(f);
+        CHECK_EQ_INT(answered, 10);
+        n = ask("www.fwd.test", DNS_T_A, r);
+        CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    }
 
     /* local_only: clients outside private ranges are refused */
     dns_engine_test_client_ip(inet_addr("8.8.4.4"));

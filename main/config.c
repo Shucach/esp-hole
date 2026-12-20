@@ -400,6 +400,37 @@ esp_err_t config_db_tries_set(uint32_t n)
     return r;
 }
 
+bool config_alert_get(upd_alert_t *a)
+{
+    memset(a, 0, sizeof(*a));
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t len = sizeof(*a);
+    bool ok = nvs_get_blob(h, "lalert", a, &len) == ESP_OK && len == sizeof(*a) && a->kind <= UPD_ALERT_DROPPED &&
+              memchr(a->list, 0, sizeof(a->list));
+    nvs_close(h);
+    if (!ok) {
+        memset(a, 0, sizeof(*a));
+    }
+    return ok;
+}
+
+esp_err_t config_alert_set(const upd_alert_t *a)
+{
+    nvs_handle_t h;
+    esp_err_t r = nvs_open(NS, NVS_READWRITE, &h);
+    if (r == ESP_OK) {
+        r = nvs_set_blob(h, "lalert", a, sizeof(*a));
+        if (r == ESP_OK) {
+            r = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    return r;
+}
+
 esp_err_t config_factory_reset(void)
 {
     ESP_LOGW(TAG, "factory reset");

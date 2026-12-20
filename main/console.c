@@ -84,6 +84,12 @@ static int cmd_status(int argc, char **argv)
         strftime(tb[1], sizeof(tb[1]), "%Y-%m-%d %H:%M:%S", localtime_r(&tnext, &tm));
     }
     printf("time        %s; next update %s\n", tb[0], tb[1]);
+    if (us.alert.kind == UPD_ALERT_FULL) {
+        printf("ATTENTION   the blocklists do not fit any more (%s), the old database stays in use: "
+               "switch a list off\n", us.alert.list);
+    } else if (us.alert.kind == UPD_ALERT_DROPPED) {
+        printf("ATTENTION   switched off, did not fit: %s\n", us.alert.list);
+    }
     printf("heap        free %u, min %u, largest %u\n", (unsigned)esp_get_free_heap_size(),
            (unsigned)esp_get_minimum_free_heap_size(),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

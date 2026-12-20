@@ -66,6 +66,14 @@ void dns_engine_test_client_ip(uint32_t ip)
     s_test_client_ip = ip;
 }
 #define POLICY_IP(ip) (s_test_client_ip ? s_test_client_ip : (ip))
+static int s_udp_for_test = -1;
+/* Host tests only: the receive queue limit of the DNS socket. */
+int dns_engine_test_udp_queue(void)
+{
+    int q = 0;
+    socklen_t l = sizeof(q);
+    return getsockopt(s_udp_for_test, SOL_SOCKET, SO_RCVBUF, &q, &l) == 0 ? q : -1;
+}
 #else
 #define POLICY_IP(ip) (ip)
 #endif
@@ -708,6 +716,14 @@ static int make_udp(uint16_t port)
     }
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (port) {
+        /* Bounded queue: what does not fit is dropped at once (lwIP checks it
+         * on arrival), it never waits. Each queued packet holds a Wi-Fi
+         * receive buffer, so a flood of big packets would otherwise take the
+         * RAM a list update needs. Real queries are small and always fit. */
+        int q = EH_DNS_UDP_QUEUE_KB * 1024;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &q, sizeof(q));
+    }
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -1398,6 +1414,9 @@ bool dns_engine_start(uint16_t port)
         return false;
     }
     s_udp = make_udp(port);
+#ifndef ESP_PLATFORM
+    s_udp_for_test = s_udp;
+#endif
     s_upsock = make_udp(0);
     if (s_udp < 0 || s_upsock < 0) {
         PLOGE(TAG, "cannot bind UDP port %u (errno %d)", (unsigned)port, errno);

@@ -19,6 +19,7 @@
 #include "dns_engine.h"
 #include "eh_limits.h"
 #include "esp_err.h"
+#include "upd_policy.h" /* upd_alert_t */
 #include "settings.h" /* eh_settings_t, cfg_source_t, cfg_srcmeta_t */
 
 esp_err_t config_init(void);
@@ -49,6 +50,9 @@ uint32_t config_boot_count(void);
 /* Database writes started since the last one that ended cleanly. */
 uint32_t config_db_tries_get(void);
 esp_err_t config_db_tries_set(uint32_t n);
+/* Message for the admin about the lists (NVS "lalert"); get: false = none stored. */
+bool config_alert_get(upd_alert_t *a);
+esp_err_t config_alert_set(const upd_alert_t *a);
 
 /* Erase settings, credentials, rules and blocklist database. */
 esp_err_t config_factory_reset(void);

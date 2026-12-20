@@ -7,6 +7,16 @@ menu "EspHole resource limits"
         help
             Size of the pending query table. ~210 bytes each.
 
+    config EH_DNS_UDP_QUEUE_KB
+        int "DNS: queries waiting in the UDP socket (KB of payload)"
+        range 2 64
+        default 6
+        help
+            A packet that would make the queue of the DNS socket larger is
+            dropped on arrival, so a flood of big packets cannot hold the RAM
+            of the Wi-Fi receive buffers. Real queries are 30-300 bytes: 6 KB
+            are dozens of them, nobody waits for room.
+
     config EH_CACHE_SMALL_SLOTS
         int "DNS cache: 128-byte slots"
         range 8 2048

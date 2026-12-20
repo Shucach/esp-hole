@@ -15,8 +15,8 @@
     "upstreams[].ip", "upstreams[].port", "upstreams[].sent", "upstreams[].answered", "upstreams[].timeouts",
     "upstreams[].rtt", "upstreams[].down",
     "db.valid", "db.domains",
-    "update.running", "update.state", "update.source", "update.bytes", "update.total", "update.keys",
-    "update.result", "update.next_run",
+    "update.running", "update.trial", "update.state", "update.source", "update.bytes", "update.total", "update.keys",
+    "update.result", "update.next_run", "update.alert.kind", "update.alert.list", "update.alert.since", "db.built_at",
     "rules.allow", "rules.deny"
   ],
   "GET /api/history": ["slot_s", "uptime", "total", "blocked"],
@@ -27,11 +27,13 @@
   "GET /api/lists": [
     "max_sources", "update_enabled", "update_interval_h", "update_hour",
     "sources[].name", "sources[].url", "sources[].enabled", "sources[].format", "sources[].wildcard",
+    "sources[].kb", "catalog[].name", "catalog[].url", "catalog[].about", "catalog[].domains", "catalog[].kb",
     "sources[].meta.valid", "sources[].meta.invalid", "sources[].meta.bytes", "sources[].meta.checked_at",
     "sources[].meta.updated_at", "sources[].meta.error", "sources[].meta.sha256",
-    "db.valid", "db.kind", "db.domains", "db.wildcards", "db.bytes", "db.capacity", "db.built_at", "db.slot",
+    "db.valid", "db.kind", "db.domains", "db.wildcards", "db.bytes", "db.capacity", "db.fit_kb", "db.built_at", "db.slot",
     "db.generation", "db.fallback", "db.sources[].name", "db.sources[].valid", "db.sources[].invalid",
-    "update.running", "update.result", "update.next_run"
+    "update.running", "update.trial", "update.result", "update.next_run",
+    "update.alert.kind", "update.alert.list", "update.alert.since"
   ],
   "GET /api/rules": ["allow", "deny", "max"],
   "GET /api/check": ["domain", "status", "blocked", "reason"],

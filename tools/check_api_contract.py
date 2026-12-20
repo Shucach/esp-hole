@@ -4,7 +4,7 @@
 web/test/api_contract.json lists, per endpoint, the response members app.js
 reads.  For each endpoint this script finds the handler in main/web.c's route
 table, collects the handler and every function it calls (transitively, within
-main/web.c and components/eh_app/settings_json.c), gathers the key literals
+main/web.c and the JSON writers of components/eh_app), gathers the key literals
 written through jw_*() and checks that every component of every contract path
 is among them.  Catches renamed/removed JSON keys and missing routes without
 hardware.  The mock device (web/test/mock_device.mjs) is checked against the
@@ -18,7 +18,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = [ROOT / "main/web.c", ROOT / "components/eh_app/settings_json.c"]
+SOURCES = [ROOT / "main/web.c", ROOT / "components/eh_app/settings_json.c",
+           ROOT / "components/eh_app/catalog.c"]
 QLOG = ROOT / "components/eh_core/qlog.c"
 CONTRACT = ROOT / "web/test/api_contract.json"
 # members added by send_json_msg() / generic writers

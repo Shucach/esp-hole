@@ -28,6 +28,8 @@
 </header>
 <div id="toast" class="toast hidden" role="status"></div>
 <main>
+<!-- needs a decision of the admin; shown on every page -->
+<div id="alert" class="alert hidden" role="alert"></div>
 
 <!-- login -->
 <section id="p-login" class="page hidden">
@@ -133,19 +135,22 @@
     <div class="progress hidden" id="u-prog"><div></div></div>
   </div>
   <div class="card">
-    <h3>Sources</h3>
-    <p class="muted small">HTTPS only. Formats: hosts file, plain domain list or Adblock-style <code>||domain^</code>. With "wildcard" every entry also blocks its subdomains.</p>
+    <h3>Lists</h3>
+    <p class="muted small">Switch on the lists you need. New lists are downloaded and checked first: if they do not fit into the device, nothing is saved and the current lists keep working.</p>
+    <p class="muted small">Your own lists: HTTPS only. Formats: hosts file, plain domain list or Adblock-style <code>||domain^</code>. With "wildcard" every entry also blocks its subdomains.</p>
     <table class="tbl src" id="t-src">
       <thead><tr><th>On</th><th>Name</th><th>URL</th><th>Format</th><th>Wildcard</th><th>Status</th><th></th></tr></thead>
       <tbody></tbody></table>
     <div class="row wrap bar-end">
-      <button class="secondary" id="b-src-add">Add source</button>
+      <button class="secondary" id="b-src-add">Add your own list</button>
+      <span id="src-fit" class="muted small" role="status"></span>
     </div>
+    <div class="progress" id="src-bar"><div></div></div>
     <div class="row wrap bar-end sep">
       <label class="inline"><input type="checkbox" id="s-upd-en"> Automatic updates every</label>
       <input type="number" id="s-upd-int" min="1" max="168" class="w5" aria-label="Update interval in hours"><span>hours</span>
       <label class="inline">at <select id="s-upd-hour"></select></label>
-      <button id="b-src-save" class="push">Save sources and schedule</button>
+      <button id="b-src-save" class="push">Save lists and schedule</button>
     </div>
   </div>
 </section>

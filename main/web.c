@@ -21,6 +21,7 @@
 
 #include "auth.h"
 #include "cJSON.h"
+#include "catalog.h"
 #include "json_in.h"
 #include "jw.h"
 #include "netutil.h"
@@ -46,6 +47,7 @@
 #include "rules.h"
 #include "sdkconfig.h"
 #include "time_sync.h"
+#include "upd_policy.h"
 #include "updater.h"
 #include "wifi_mgr.h"
 
@@ -427,6 +429,7 @@ static void write_db(jw_t *w)
     jw_int(w, "wildcards", g.nwild);
     jw_int(w, "bytes", g.bytes);
     jw_int(w, "capacity", g.capacity);
+    jw_int(w, "fit_kb", upd_fit_kb(g.capacity));
     jw_int(w, "generation", g.generation);
     jw_str(w, "kind", g.kind == BLDB_KIND_MERGED ? "merged" : g.kind == BLDB_KIND_RUNS ? "runs" : "");
     jw_int(w, "built_at", g.built_at);
@@ -461,6 +464,7 @@ static void write_update(jw_t *w)
     updater_get_status(&u);
     jw_open(w, "update", '{');
     jw_bool(w, "running", u.running);
+    jw_bool(w, "trial", u.trial);
     jw_str(w, "state", upd_state_str(u.state));
     jw_int(w, "source", u.source);
     jw_int(w, "bytes", u.bytes);
@@ -471,6 +475,11 @@ static void write_update(jw_t *w)
     jw_int(w, "next_run", u.next_run);
     jw_int(w, "fails", u.fails);
     jw_str(w, "result", u.result);
+    jw_open(w, "alert", '{');
+    jw_str(w, "kind", upd_alert_name(u.alert.kind));
+    jw_str(w, "list", u.alert.list);
+    jw_int(w, "since", u.alert.since);
+    jw_close(w, '}');
     jw_close(w, '}');
 }
 
@@ -748,21 +757,80 @@ static void write_sources(jw_t *w, const eh_settings_t *s, bool with_meta)
     free(meta);
 }
 
-static esp_err_t apply_settings_json(httpd_req_t *req, const cJSON *j)
+/* May these lists be tried out now?  Nothing has been stored yet. */
+static bool trial_possible(const eh_settings_t *s, char *err, size_t errlen)
 {
-    eh_settings_t *s = malloc(sizeof(*s));
-    char err[160] = "";
-    if (!s) {
-        return send_json_msg(req, "500 Internal Server Error", false, "out of memory");
+    cfg_srcmeta_t *meta = malloc(sizeof(cfg_srcmeta_t) * EH_MAX_SOURCES);
+    if (!meta) {
+        snprintf(err, errlen, "out of memory");
+        return false;
     }
-    config_get(s);
-    uint32_t sig = settings_sources_sig(s);
-    bool ok = settings_from_json(j, s, err, sizeof(err)) && config_set(s, err, sizeof(err)) == ESP_OK;
-    if (ok && settings_sources_sig(s) != sig) {
+    updater_get_meta(meta);
+    gravity_info_t g;
+    gravity_get_info(&g);
+    bool ok = upd_fits(s->sources, meta, g.capacity, err, errlen) && config_validate(s, err, errlen);
+    free(meta);
+    if (ok && (!wifi_mgr_connected() || !time_synced())) {
+        snprintf(err, errlen, "not saved: new lists are downloaded and checked first, which needs a network "
+                 "connection and the time (NTP)");
+        ok = false;
+    }
+    return ok;
+}
+
+/*
+ * Apply settings.  New or changed lists are not stored here: the updater tries
+ * them first (*trial = true) and stores them if the database could be built.
+ */
+static bool save_settings(const cJSON *j, bool *trial, char *err, size_t errlen)
+{
+    eh_settings_t *s = malloc(2 * sizeof(*s)); /* s[0] stored, s[1] new */
+    *trial = false;
+    if (!s) {
+        snprintf(err, errlen, "out of memory");
+        return false;
+    }
+    config_get(&s[0]);
+    s[1] = s[0];
+    bool ok = settings_from_json(j, &s[1], err, errlen);
+    const bool lists = ok && settings_sources_sig(&s[0]) != settings_sources_sig(&s[1]);
+    if (lists) {
+        updater_status_t u;
+        updater_get_status(&u);
+        if (u.running) {
+            snprintf(err, errlen, "not saved: an update is running, try again when it is finished");
+            ok = false;
+        } else if (upd_needs_trial(s[0].sources, s[1].sources)) {
+            *trial = ok = trial_possible(&s[1], err, errlen);
+        }
+    }
+    if (*trial) {
+        for (int i = 0; i < EH_MAX_SOURCES; i++) {
+            cfg_source_t keep = s[0].sources[i];
+            s[0].sources[i] = s[1].sources[i];
+            s[1].sources[i] = keep;
+        }
+    }
+    ok = ok && config_set(&s[1], err, errlen) == ESP_OK;
+    if (ok && *trial) {
+        ok = updater_try_sources(s[0].sources);
+        if (!ok) {
+            snprintf(err, errlen, "lists not saved: the check could not be started, try again");
+        }
+    } else if (ok && lists) {
         updater_sources_changed();
     }
     free(s);
-    return send_json_msg(req, ok ? NULL : "400 Bad Request", ok, ok ? "saved" : err);
+    return ok;
+}
+
+static esp_err_t apply_settings_json(httpd_req_t *req, const cJSON *j)
+{
+    char err[160] = "";
+    bool trial;
+    bool ok = save_settings(j, &trial, err, sizeof(err));
+    return send_json_msg(req, ok ? NULL : "400 Bad Request", ok,
+                         !ok ? err : trial ? "checking the new lists, they are saved if they fit" : "saved");
 }
 
 static esp_err_t h_settings_get(httpd_req_t *req)
@@ -805,6 +873,9 @@ static esp_err_t h_lists_get(httpd_req_t *req)
     jw_t *w = jw_begin(req);
     if (w) {
         write_sources(w, s, true);
+        gravity_info_t g;
+        gravity_get_info(&g);
+        catalog_write_json(w, upd_fit_kb(g.capacity));
         jw_int(w, "max_sources", EH_MAX_SOURCES);
         jw_bool(w, "update_enabled", s->update_enabled);
         jw_int(w, "update_interval_h", s->update_interval_h);
@@ -822,6 +893,12 @@ static esp_err_t h_lists_post(httpd_req_t *req)
     cJSON *j = read_json(req, 4096);
     if (!j) {
         return send_json_msg(req, "400 Bad Request", false, "invalid JSON");
+    }
+    bool seen = false;
+    if (json_bool(j, "seen", &seen) && seen) {
+        cJSON_Delete(j);
+        updater_alert_seen();
+        return send_json_msg(req, NULL, true, "message closed");
     }
     /* only list related fields */
     cJSON *f = cJSON_CreateObject();
@@ -1080,17 +1157,12 @@ static esp_err_t h_import(httpd_req_t *req)
     if (sources) {
         cJSON_AddItemToObject(settings, "sources", sources);
     }
-    eh_settings_t *s = malloc(sizeof(*s));
     char err[160] = "";
-    char msg[160] = "configuration imported";
-    bool ok = false;
-    if (s) {
-        config_get(s);
-        ok = settings_from_json(settings, s, err, sizeof(err)) && config_set(s, err, sizeof(err)) == ESP_OK;
-        free(s);
-    }
+    char msg[160];
+    bool trial;
+    bool ok = save_settings(settings, &trial, err, sizeof(err));
+    snprintf(msg, sizeof(msg), "configuration imported%s", trial ? ", new lists are saved if they fit" : "");
     if (ok) {
-        updater_sources_changed();
         const cJSON *rules = cJSON_GetObjectItemCaseSensitive(j, "rules");
         const cJSON *arr[2] = {cJSON_GetObjectItemCaseSensitive(rules, "allow"),
                                cJSON_GetObjectItemCaseSensitive(rules, "deny")};
@@ -1117,7 +1189,8 @@ static esp_err_t h_import(httpd_req_t *req)
             }
         }
         if (skipped) {
-            snprintf(msg, sizeof(msg), "configuration imported, %u rules skipped: %s", skipped, rules_result_str(why));
+            size_t n = strlen(msg);
+            snprintf(msg + n, sizeof(msg) - n, ", %u rules skipped: %s", skipped, rules_result_str(why));
         }
         if (config_rules_save() != ESP_OK) {
             ok = false;

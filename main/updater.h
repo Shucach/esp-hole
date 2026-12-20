@@ -24,6 +24,7 @@ typedef enum {
 typedef struct {
     upd_state_t state;
     bool running;
+    bool trial;          /* last/current run tries lists that are not stored yet */
     int source;          /* index being downloaded */
     uint32_t bytes;      /* bytes of the current source */
     int32_t total;       /* Content-Length or -1 */
@@ -33,14 +34,24 @@ typedef struct {
     int64_t next_run;    /* epoch of next scheduled attempt (0 = unknown) */
     uint32_t fails;      /* consecutive failures */
     char result[112];    /* human readable result of the last run */
+    upd_alert_t alert;   /* survives a restart */
 } updater_status_t;
 
 void updater_init(void);
 /* Start an update now.  force = rebuild even if sources are unchanged. */
 bool updater_trigger(bool force);
+/*
+ * Build a database from these lists (EH_MAX_SOURCES entries, copied) and store
+ * them in the settings only if that worked.  Otherwise settings and database
+ * stay as they are, so the scheduled update never meets lists that do not fit.
+ * false: an update is running or no memory.
+ */
+bool updater_try_sources(const cfg_source_t *src);
 /* Scheduler, called about once a minute. */
 void updater_tick(void);
 void updater_get_status(updater_status_t *st);
 void updater_get_meta(cfg_srcmeta_t meta[EH_MAX_SOURCES]);
+/* The admin has read that lists were switched off. */
+void updater_alert_seen(void);
 /* Forget download metadata (e.g. after the source list changed). */
 void updater_sources_changed(void);

@@ -7,6 +7,7 @@
 #include "domain.h"
 #include "netutil.h"
 #include "settings.h"
+#include "upd_policy.h"
 
 const char *json_str(const cJSON *o, const char *k)
 {
@@ -50,6 +51,7 @@ void settings_write_sources(jw_t *w, const eh_settings_t *s, const cfg_srcmeta_t
         jw_bool(w, "wildcard", src->wildcard);
         if (meta) {
             const cfg_srcmeta_t *m = &meta[i];
+            jw_int(w, "kb", upd_source_kb(src, meta));
             jw_open(w, "meta", '{');
             jw_int(w, "valid", m->valid);
             jw_int(w, "invalid", m->invalid);

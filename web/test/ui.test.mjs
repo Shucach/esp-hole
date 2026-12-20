@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { JSDOM } from 'jsdom';
-import { createMock, mockFetch } from './mock_device.mjs';
+import { CATALOG, OFFERED, createMock, mockFetch } from './mock_device.mjs';
 
 const open = [];
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -431,21 +431,49 @@ test('upstream servers: built-in checkboxes, order, limits, custom servers', asy
   close(ui);
 });
 
-test('lists page: sources, add/save, update now', async () => {
+const rowOf = (ui, text) => ui.$$('#t-src tbody tr').find(tr => tr.textContent.includes(text));
+const tick = (ui, box, on) => { box.checked = on; box.dispatchEvent(new ui.w.Event('change', { bubbles: true })); };
+const onBox = row => row.querySelector('input[type=checkbox]');
+
+test('catalog: names fit the settings, https only, defaults leave room', () => {
+  assert.equal(CATALOG.length, 14, 'the parser of the mock found every entry');
+  assert.equal(new Set(CATALOG.map(c => c.url)).size, CATALOG.length);
+  for (const c of CATALOG) {
+    assert.ok(c.about && c.name.length <= 23 && c.url.length <= 199 && c.url.startsWith('https://'), c.name);
+  }
+  assert.deepEqual(CATALOG.filter(c => c.on).map(c => c.name), ['StevenBlack', 'EasyPrivacy', 'HaGeZi Fake']);
+});
+
+test('lists page: catalog, own list, update now', async () => {
   const ui = boot({}, '#lists');
   await login(ui);
-  await until(() => ui.$$('#t-src tbody tr').length === 1, 'sources');
+  await until(() => ui.$$('#t-src tbody tr').length === OFFERED.length, 'stored list + the rest of the catalog');
   assert.match(ui.$('#t-db').textContent, /91,974/);
   assert.match(ui.$('#t-db').textContent, /previous database kept/);
   assert.match(ui.$('#u-state').textContent, /next check/);
+  /* stored first, then what is not in use, each with a description and no Remove button */
+  const first = ui.$$('#t-src tbody tr')[0];
+  assert.match(first.textContent, /StevenBlack.*Ads, trackers, malware sites/);
+  assert.equal(onBox(first).checked, true);
+  assert.equal(ui.$$('#t-src tbody input[aria-label^=Enabled]:checked').length, 1);
+  assert.equal(ui.$$('#t-src tbody button').length, 0);
+  assert.match(ui.$('#src-fit').textContent, /1 list, about 614 of 1,334 KB \(46%\)/);
+  assert.match(rowOf(ui, 'EasyPrivacy').textContent, /~43,665 domains, 28% of the space/);
+  assert.equal(ui.$$('#t-src tbody select').length, 0, 'no options for the built-in lists');
+  /* what can never fit into this device is not offered */
+  assert.ok(OFFERED.length < CATALOG.length);
+  assert.equal(rowOf(ui, 'HaGeZi TIF medium'), undefined);
+
   ui.$('#b-src-add').click();
   ui.$('#b-src-add').click();
-  assert.equal(ui.$$('#t-src tbody tr').length, 3);
-  const row = ui.$$('#t-src tbody tr')[1];
+  assert.equal(ui.$$('#t-src tbody tr').length, OFFERED.length + 2);
+  const row = ui.$$('#t-src tbody tr')[OFFERED.length];
   const inputs = row.querySelectorAll('input');
   inputs[1].value = 'Extra';
   inputs[2].value = 'https://lists.example/ads.txt';
+  inputs[2].dispatchEvent(new ui.w.Event('input'));
   row.querySelector('select').value = 'adblock';
+  assert.match(ui.$('#src-fit').textContent, /2 lists.*1 of unknown size/);
   /* nightly update hour: shown from the device, only for daily or rarer runs */
   const hour = ui.$('#s-upd-hour');
   assert.equal(hour.options.length, 25);
@@ -460,21 +488,111 @@ test('lists page: sources, add/save, update now', async () => {
   ui.$('#b-src-save').click();
   await until(() => lastReq(ui, 'POST', '/api/lists'), 'lists post');
   const b = lastReq(ui, 'POST', '/api/lists').body;
-  assert.equal(b.sources.length, 2, 'empty row dropped');
+  assert.equal(b.sources.length, 2, 'empty row and unused catalog entries are not stored');
   assert.deepEqual(b.sources[1], { enabled: true, name: 'Extra', url: 'https://lists.example/ads.txt', format: 'adblock', wildcard: false });
   assert.equal(b.update_interval_h, 12);
   assert.equal(b.update_hour, 4);
-  await until(() => ui.$$('#t-src tbody tr').length === 2, 'reloaded');
-  await until(() => ui.$$('#t-src tbody tr')[1].textContent.includes('error: HTTP 404'), 'meta error shown');
-  /* more than 4 sources is refused in the UI */
+  /* tried out first: not stored yet, no second change meanwhile */
+  await until(() => /not saved yet/.test(ui.$('#u-state').textContent), 'trial shown');
+  assert.equal(ui.mock.state.sources.length, 1);
+  assert.equal(ui.$('#b-src-save').disabled, true);
+  await until(() => ui.$$('#t-src tbody tr').length === OFFERED.length + 1, 'reloaded', 6000);
+  assert.equal(ui.mock.state.sources.length, 2);
+  assert.match(ui.$('#toast').textContent, /database updated/);
+  assert.equal(ui.$('#b-src-save').disabled, false);
+  assert.ok(ui.$$('#t-src tbody tr')[1].textContent.includes('error: HTTP 404'), 'meta error shown');
+  /* more than 4 lists are refused in the UI */
   ui.$('#b-src-add').click();
   ui.$('#b-src-add').click();
   ui.$('#b-src-add').click();
-  assert.equal(ui.$$('#t-src tbody tr').length, 4);
+  assert.equal(ui.$$('#t-src tbody tr').length, OFFERED.length + 3);
   assert.match(ui.$('#toast').textContent, /At most 4/);
   ui.$('#b-update-force').click();
   await until(() => ui.mock.state.updates === 1, 'update started');
   assert.deepEqual(lastReq(ui, 'POST', '/api/update').body, { force: true });
+  close(ui);
+});
+
+test('message for the admin: waits on every page until the lists fit again', async () => {
+  const ui = boot({}, '#rules');
+  ui.mock.state.alert = { kind: 'full', list: '<b>Easy</b>Privacy', since: 1766000000 };
+  const box = ui.$('#alert');
+  await until(() => visible(ui, 'p-login'), 'login page');
+  assert.ok(box.classList.contains('hidden'), 'nothing is told before the login');
+  await login(ui);
+  for (const p of ['rules', 'log', 'dash', 'settings', 'lists']) {
+    box.replaceChildren(); box.dataset.key = ''; box.classList.add('hidden');
+    ui.w.location.hash = '#' + p;
+    if (p === 'rules') ui.w.dispatchEvent(new ui.w.Event('hashchange'));
+    await until(() => visible(ui, 'p-' + p) && !box.classList.contains('hidden') && box.textContent, 'message on ' + p);
+  }
+  assert.match(box.textContent, /not being updated.*limit was reached in <b>Easy<\/b>Privacy.*previous database from .* stays in use.*Switch off/);
+  assert.equal(box.querySelector('button'), null, 'cannot be dismissed, only solved');
+  assert.equal(box.querySelector('a').getAttribute('href'), '#lists');
+  assert.ok(box.querySelector('a').matches('.button'), 'styled like the other buttons');
+  ui.mock.state.alert = { kind: 'none', list: '', since: 0 };
+  await until(() => box.classList.contains('hidden'), 'gone once an update works', 6000);
+  close(ui);
+});
+
+test('message for the admin: a list that was switched off is confirmed', async () => {
+  const ui = boot({}, '#lists');
+  ui.mock.state.alert = { kind: 'dropped', list: 'HaGeZi Fake', since: 1766000000 };
+  await login(ui);
+  const box = ui.$('#alert');
+  await until(() => /HaGeZi Fake did not fit/.test(box.textContent), 'message');
+  box.querySelector('button').click();
+  await until(() => box.classList.contains('hidden'), 'closed');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/lists').body, { seen: true });
+  close(ui);
+});
+
+test('lists page: options set on a built-in list stay visible and stored', async () => {
+  const ui = boot({}, '#lists');
+  ui.mock.state.sources[0].wildcard = true;
+  await login(ui);
+  await until(() => rowOf(ui, 'StevenBlack'), 'catalog');
+  const wc = rowOf(ui, 'StevenBlack').querySelector('input[aria-label=Wildcard]');
+  assert.equal(wc.checked, true);
+  ui.$('#b-src-save').click();
+  await until(() => lastReq(ui, 'POST', '/api/lists'), 'saved');
+  assert.equal(lastReq(ui, 'POST', '/api/lists').body.sources[0].wildcard, true);
+  close(ui);
+});
+
+test('lists page: a selection that does not fit is not saved', async () => {
+  const ui = boot({}, '#lists');
+  await login(ui);
+  await until(() => rowOf(ui, 'HaGeZi Fake'), 'catalog');
+  /* known sizes: refused before anything is sent */
+  tick(ui, onBox(rowOf(ui, 'Phishing Army')), true);
+  assert.match(ui.$('#src-fit').textContent, /1,765 of 1,334 KB \(132%\).*Too much/);
+  assert.ok(ui.$('#src-fit').classList.contains('warn'));
+  ui.$('#b-src-save').click();
+  assert.match(ui.$('#toast').textContent, /Not saved/);
+  assert.equal(lastReq(ui, 'POST', '/api/lists'), undefined);
+  tick(ui, onBox(rowOf(ui, 'Phishing Army')), false);
+  assert.ok(!ui.$('#src-fit').classList.contains('warn'));
+  /* too many lists */
+  for (const n of ['HaGeZi Fake', 'Perflyst', 'DoH servers', 'EasyPrivacy']) tick(ui, onBox(rowOf(ui, n)), true);
+  ui.$('#b-src-save').click();
+  assert.match(ui.$('#toast').textContent, /At most 4/);
+  assert.equal(lastReq(ui, 'POST', '/api/lists'), undefined);
+  for (const n of ['HaGeZi Fake', 'Perflyst', 'DoH servers', 'EasyPrivacy']) tick(ui, onBox(rowOf(ui, n)), false);
+  /* unknown size: the device finds out, reports it and keeps the stored lists */
+  ui.$('#b-src-add').click();
+  const inputs = ui.$$('#t-src tbody tr').at(-1).querySelectorAll('input');
+  inputs[1].value = 'Big';
+  inputs[2].value = 'https://lists.example/huge.txt';
+  ui.$('#b-src-save').click();
+  await until(() => /not saved: Big: database capacity exceeded/.test(ui.$('#toast').textContent), 'trial failed', 6000);
+  assert.ok(ui.$('#toast').classList.contains('err'));
+  await until(() => ui.$$('#t-src tbody tr').length === OFFERED.length, 'stored lists shown again');
+  assert.deepEqual(ui.mock.state.sources.map(s => s.name), ['StevenBlack']);
+  /* switching a list off needs no trial */
+  tick(ui, onBox(rowOf(ui, 'StevenBlack')), false);
+  ui.$('#b-src-save').click();
+  await until(() => ui.mock.state.sources.length === 0, 'saved at once');
   close(ui);
 });
 

@@ -58,6 +58,7 @@
       throw new Error(j.error || 'login required');
     }
     if (!r.ok || j.ok === false) throw new Error(j.error || ('HTTP ' + r.status));
+    if (j.update && j.db) showAlert(j.update.alert, j.db);
     return j;
   }
 
@@ -94,6 +95,24 @@
   /* header row; labels starting with '>' belong to right-aligned number columns */
   const thRow = (...h) => el('tr', null, ...h.map(x => x[0] === '>' ? el('th', { class: 'num', text: x.slice(1) }) : el('th', { text: x })));
 
+  /* ---- message that waits for the admin ---- */
+  let alertOn = false;
+  function showAlert(a, db) {
+    alertOn = a.kind !== 'none';
+    const box = $('#alert'), key = a.kind + a.list + a.since + db.valid;
+    box.classList.toggle('hidden', !alertOn);
+    if (!alertOn || box.dataset.key === key) { if (!alertOn) box.dataset.key = ''; return; }
+    box.dataset.key = key;
+    const full = a.kind === 'full';
+    box.replaceChildren(
+      el('span', null, el('b', { text: full ? 'Blocklists are not being updated. ' : 'A blocklist was switched off. ' }),
+        full ? 'They have grown and do not fit into the device any more' + (a.list ? ' (the limit was reached in ' + a.list + ')' : '') + ', since ' + when(a.since) + '. ' +
+            (db.valid ? 'The previous database from ' + when(db.built_at) + ' stays in use. ' : 'Nothing is blocked by the lists. ') + 'Switch off the list you need least.'
+          : a.list + ' did not fit into the device. The other lists work.'),
+      el('div', null, el('a', { class: 'button', href: '#lists', text: 'Choose lists' }),
+        full ? null : el('button', { class: 'secondary', text: 'OK', onclick: async () => { if (await act(() => api('/api/lists', { seen: true }))) route(); } })));
+  }
+
   /* ---- routing ---- */
   async function route() {
     clearInterval(timer); timer = null;
@@ -115,6 +134,8 @@
     $$('.page').forEach(s => s.classList.toggle('hidden', s.id !== 'p-' + p));
     $('#nav').classList.toggle('hidden', !authInfo.auth);
     $('#logout').classList.toggle('hidden', !authInfo.auth);
+    $('#alert').classList.toggle('hidden', !alertOn || !authInfo.auth);
+    if (p === 'log' || p === 'rules') api('/api/status').catch(() => {}); /* the other pages ask for it anyway */
     if (p === 'login') $('#f-login').elements.password.focus();
     $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.page === p));
     const loaders = { dash: loadDash, log: loadLog, lists: loadLists, rules: loadRules, settings: loadSettings, setup: loadSetup };
@@ -307,29 +328,51 @@
   $('#l-more').addEventListener('click', () => { $('#l-auto').checked = false; loadLog(true); });
 
   /* ---- blocklists ---- */
-  function srcRow(s) {
+  let maxSources = 4, fitKb = 0;
+  /* s: a stored or new list; cat: its entry in the firmware's catalog, if any */
+  function srcRow(s, cat) {
     const m = s.meta || {};
-    const tr = el('tr');
-    const on = el('input', { type: 'checkbox', 'aria-label': 'Enabled' }); on.checked = !!s.enabled;
+    const tr = el('tr', cat ? { class: 'cat' } : null);
+    const on = el('input', { type: 'checkbox', 'aria-label': 'Enabled' + (cat ? ' ' + cat.name : ''), onchange: showFit }); on.checked = !!s.enabled;
     const name = el('input', { maxlength: 23, placeholder: 'Name', 'aria-label': 'Name' }); name.value = s.name || '';
-    const url = el('input', { maxlength: 199, placeholder: 'https://...', 'aria-label': 'URL' }); url.value = s.url || '';
+    const url = el('input', { maxlength: 199, placeholder: 'https://...', 'aria-label': 'URL', oninput: showFit }); url.value = s.url || '';
     const fm = el('select', { 'aria-label': 'Format' }, ...['auto', 'hosts', 'domains', 'adblock'].map(v => el('option', { value: v, text: v })));
     fm.value = s.format || 'auto';
     const wc = el('input', { type: 'checkbox', 'aria-label': 'Wildcard' }); wc.checked = !!s.wildcard;
     let st = '';
     if (m.error) st = 'error: ' + m.error;
     else if (m.updated_at) st = fmt(m.valid) + ' domains' + (m.invalid ? ', ' + fmt(m.invalid) + ' invalid' : '') + ', ' + kb(m.bytes);
+    else if (cat) st = '~' + fmt(cat.domains) + ' domains, ' + Math.ceil(100 * cat.kb / fitKb) + '% of the space';
     else st = 'not downloaded';
     const stTd = el('td', { class: 's-st small' + (m.error ? ' warn' : ' muted'), text: st });
     if (m.checked_at) stTd.title = 'checked ' + when(m.checked_at) + (m.sha256 ? '\nsha256 ' + m.sha256 : '');
-    const del = el('button', { class: 'mini secondary', text: 'Remove', onclick: () => tr.remove() });
+    const del = el('button', { class: 'mini secondary', text: 'Remove', onclick: () => { tr.remove(); showFit(); } });
     url.title = url.value;
-    tr.append(el('td', null, on), el('td', { class: 's-name' }, name), el('td', { class: 's-url' }, url), el('td', { class: 's-fmt' }, fm),
-      el('td', { class: 's-wc' }, wc), stTd, el('td', { class: 'act' }, del));
+    /* the built-in lists need no options; shown only if somebody has set them */
+    const opts = !cat || fm.value !== 'auto' || wc.checked;
+    tr.append(el('td', null, on),
+      el('td', { class: 's-name' }, cat ? el('b', { text: cat.name }) : name, cat ? el('div', { class: 'muted small', text: cat.about }) : null),
+      el('td', { class: 's-url' }, cat ? el('a', { class: 'small', href: cat.url, target: '_blank', rel: 'noreferrer', text: cat.url }) : url),
+      el('td', { class: 's-fmt' }, opts ? fm : null), el('td', { class: 's-wc' }, opts ? wc : null), stTd, el('td', { class: 'act' }, cat ? null : del));
     tr.get = () => ({ enabled: on.checked, name: name.value.trim(), url: url.value.trim(), format: fm.value, wildcard: wc.checked });
+    tr.kb = () => (url.value.trim() === s.url && s.kb) || 0; /* 0 = unknown */
     return tr;
   }
-  let maxSources = 4;
+  /* what would be stored: the user's own lists and the built-in ones that are on */
+  const srcPicked = () => $$('#t-src tbody tr').filter(tr => { const s = tr.get(); return s.url && (s.enabled || !tr.matches('.cat')); });
+  /* estimate only, the device decides when the lists are saved */
+  function showFit() {
+    const on = srcPicked().filter(tr => tr.get().enabled);
+    const kbs = on.reduce((n, tr) => n + tr.kb(), 0), unknown = on.filter(tr => !tr.kb()).length;
+    const pct = fitKb ? Math.round(100 * kbs / fitKb) : 0;
+    const over = fitKb > 0 && kbs > fitKb;
+    $('#src-fit').textContent = 'Selected: ' + on.length + (on.length === 1 ? ' list' : ' lists') + ', about ' + fmt(kbs) + ' of ' + fmt(fitKb) + ' KB (' + pct + '%)' +
+      (unknown ? ', ' + unknown + ' of unknown size' : '') + (over ? '. Too much for this device: switch something off' : '');
+    $('#src-fit').className = 'small ' + (over ? 'warn' : 'muted');
+    $('#src-bar').classList.toggle('over', over);
+    $('#src-bar').firstElementChild.style.width = Math.min(100, pct) + '%';
+    return !over;
+  }
   function showDb(db, now) {
     kv($('#t-db'), [
       ['Status', db.valid ? 'active' + (db.kind === 'runs' ? ' (unmerged, compaction pending)' : '') : 'no database'],
@@ -343,7 +386,7 @@
   function showUpdate(u, now) {
     const parts = [];
     if (u.running) {
-      let p = u.state;
+      let p = (u.trial ? 'new lists, not saved yet: ' : '') + u.state;
       if (u.state === 'downloading') p += ' source ' + (u.source + 1) + ': ' + kb(u.bytes) + (u.total > 0 ? ' of ' + kb(u.total) : '') + ', ' + fmt(u.keys) + ' domains';
       parts.push(p);
     } else {
@@ -354,14 +397,18 @@
     const pr = $('#u-prog');
     pr.classList.toggle('hidden', !u.running);
     pr.firstElementChild.style.width = (u.running && u.total > 0 ? Math.min(100, 100 * u.bytes / u.total) : u.running ? 50 : 0) + '%';
-    $('#b-update').disabled = $('#b-update-force').disabled = u.running;
+    $('#b-update').disabled = $('#b-update-force').disabled = $('#b-src-save').disabled = u.running;
   }
   let wasRunning = false;
   async function loadLists() {
     let j;
     try { j = await api('/api/lists'); } catch (e) { return; }
     maxSources = j.max_sources;
-    $('#t-src tbody').replaceChildren(...j.sources.map(srcRow));
+    fitKb = j.db.fit_kb;
+    /* stored lists keep their order (it is part of the database), then the rest of the catalog */
+    $('#t-src tbody').replaceChildren(...j.sources.map(s => srcRow(s, j.catalog.find(c => c.url === s.url))),
+      ...j.catalog.filter(c => !j.sources.some(s => s.url === c.url)).map(c => srcRow({ name: c.name, url: c.url, kb: c.kb }, c)));
+    showFit();
     $('#s-upd-en').checked = j.update_enabled;
     $('#s-upd-int').value = j.update_interval_h;
     $('#s-upd-hour').value = String(j.update_hour);
@@ -374,7 +421,10 @@
     let s;
     try { s = await api('/api/status'); } catch (e) { return; }
     showUpdate(s.update, s.time);
-    if (wasRunning && !s.update.running) loadLists();
+    if (wasRunning && !s.update.running) {
+      if (s.update.trial) toast(s.update.result, s.update.result.startsWith('not saved'));
+      loadLists();
+    }
     wasRunning = s.update.running;
   }
   $('#s-upd-hour').append(el('option', { value: '-1', text: 'any time' }),
@@ -383,14 +433,19 @@
   function updHourState() { $('#s-upd-hour').disabled = Number($('#s-upd-int').value) < 24; }
   $('#s-upd-int').addEventListener('input', updHourState);
   $('#b-src-add').addEventListener('click', () => {
-    const tb = $('#t-src tbody');
-    if (tb.children.length >= maxSources) return toast('At most ' + maxSources + ' sources', true);
-    tb.append(srcRow({ enabled: true, format: 'auto' }));
+    const own = $$('#t-src tbody tr:not(.cat)').filter(tr => !tr.get().url).length;
+    if (srcPicked().length + own >= maxSources) return toast('At most ' + maxSources + ' lists at a time: switch one off first', true);
+    $('#t-src tbody').append(srcRow({ enabled: true, format: 'auto' }));
   });
   $('#b-src-save').addEventListener('click', async () => {
-    const sources = $$('#t-src tbody tr').map(tr => tr.get()).filter(s => s.url);
+    const sources = srcPicked().map(tr => tr.get());
+    if (sources.length > maxSources) return toast('At most ' + maxSources + ' lists at a time: switch one off first', true);
+    if (!showFit()) return toast('Not saved: the selected lists do not fit into the database', true);
     const r = await act(() => api('/api/lists', { sources, update_enabled: $('#s-upd-en').checked, update_interval_h: Number($('#s-upd-int').value), update_hour: Number($('#s-upd-hour').value) }));
-    if (r) loadLists();
+    if (!r) return;
+    /* new lists are tried out first: keep the selection on screen meanwhile */
+    await pollUpdate();
+    if (!wasRunning) loadLists();
   });
   $('#b-update').addEventListener('click', async () => { await act(() => api('/api/update', { force: false })); wasRunning = true; pollUpdate(); });
   $('#b-update-force').addEventListener('click', async () => { await act(() => api('/api/update', { force: true })); wasRunning = true; pollUpdate(); });

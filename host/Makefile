@@ -8,7 +8,7 @@ SRCS_CORE := $(CORE)/domain.c $(CORE)/bldb.c $(CORE)/dns_msg.c $(CORE)/rules.c \
              $(CORE)/dns_cache.c $(CORE)/qlog.c $(CORE)/gravity.c $(CORE)/dns_engine.c
 APP := ../components/eh_app
 SRCS_APP := $(APP)/settings.c $(APP)/settings_json.c $(APP)/jw.c $(APP)/json_in.c $(APP)/auth.c $(APP)/netutil.c \
-            $(APP)/upd_policy.c $(APP)/ui_logic.c
+            $(APP)/upd_policy.c $(APP)/catalog.c $(APP)/ui_logic.c
 # cJSON comes from ESP-IDF (same version as the firmware)
 IDF_PATH ?= $(HOME)/esp/esp-idf-v5.5.7
 CJSON := $(IDF_PATH)/components/json/cJSON

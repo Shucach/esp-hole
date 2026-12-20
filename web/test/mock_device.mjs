@@ -6,12 +6,21 @@
 //   (password of the mock: "adminpass", setup already done; add ?fresh to
 //    the first URL... or start with MOCK_FRESH=1 for the first-run flow)
 import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const STATUSES = ['forwarded', 'cached', 'blocked', 'blocked_user', 'blocked_cname', 'local', 'allowed',
   'stale', 'servfail', 'refused', 'invalid'];
+
+/* the real catalog, so that the UI is tested with what the firmware offers */
+const catalogC = readFileSync(fileURLToPath(new URL('../../components/eh_app/catalog.c', import.meta.url)), 'utf8');
+const hagezi = catalogC.match(/#define HAGEZI "([^"]+)"/)[1];
+export const CATALOG = [...catalogC.matchAll(/\{"([^"]+)",\s*(HAGEZI )?"([^"]+)",\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*([01])\}/g)]
+  .map(m => ({ name: m[1], url: (m[2] ? hagezi : '') + m[3], about: m[4], domains: +m[5], kb: +m[6], on: m[7] === '1' }));
+const FIT_KB = 1334; /* upd_fit_kb() of a C3 slot */
+export const OFFERED = CATALOG.filter(c => c.kb <= FIT_KB);
 
 export function createMock(opts = {}) {
   const st = {
@@ -36,6 +45,10 @@ export function createMock(opts = {}) {
     rules: { allow: ['good.example.com'], deny: ['*.tracker.example'] },
     log: [],
     updates: 0,
+    trial: null, // lists being tried: { sources, polls } - finished at the second status poll
+    result: 'database updated: 91974 domains',
+    wasTrial: false,
+    alert: { kind: 'none', list: '', since: 0 }, // like upd_alert_step()
     requests: [], // [{method, path, body}] for assertions
   };
   const t0 = st.now();
@@ -79,12 +92,21 @@ export function createMock(opts = {}) {
       rules: { allow: st.rules.allow.length, deny: st.rules.deny.length },
     };
   };
-  const dbBody = () => ({ valid: true, domains: 91974, wildcards: 12, bytes: 820000, capacity: 1343488,
+  const dbBody = () => ({ valid: true, domains: 91974, wildcards: 12, bytes: 820000, capacity: 1409024, fit_kb: FIT_KB,
     generation: 4, kind: 'merged', built_at: t0 - 3600, slot: 'B', fallback: true,
     sources: [{ name: 'StevenBlack', valid: 91974, invalid: 0 }] });
-  const updateBody = () => ({ running: false, state: 'idle', source: -1, bytes: 0, total: -1, keys: 0,
+  const updateBody = () => ({ running: !!st.trial, trial: !!st.trial || st.wasTrial, state: st.trial ? 'downloading' : 'idle', source: -1, bytes: 0, total: -1, keys: 0,
     last_run: t0 - 3600, last_ok: t0 - 3600, next_run: t0 + 20 * 3600, fails: 0,
-    result: 'database updated: 91974 domains' });
+    result: st.trial ? '' : st.result, alert: { ...st.alert } });
+  const kbOf = s => (CATALOG.find(c => c.url === s.url) || { kb: 0 }).kb;
+  /* like updater.c: stored only if the database could be built; a URL with "huge" does not fit */
+  function trialStep() {
+    if (!st.trial || ++st.trial.polls < 2) return;
+    const bad = st.trial.sources.find(s => s.enabled && s.url.includes('huge'));
+    if (!bad) { st.sources = st.trial.sources; st.alert = { kind: 'none', list: '', since: 0 }; }
+    st.result = bad ? 'not saved: ' + bad.name + ': database capacity exceeded' : 'database updated: 101632 domains';
+    st.trial = null;
+  }
 
   function handle(method, url, headers = {}, bodyText = '') {
     const u = new URL(url, 'http://esphole.lan');
@@ -142,7 +164,7 @@ export function createMock(opts = {}) {
     const denied = need();
     if (denied) return denied;
     switch (key) {
-      case 'GET /api/status': return { status: 200, body: statusBody() };
+      case 'GET /api/status': trialStep(); return { status: 200, body: statusBody() };
       case 'GET /api/history': {
         const total = Array.from({ length: 144 }, (_, i) => (i * 7) % 50);
         return { status: 200, body: { slot_s: 600, time: st.now(), uptime: 3725, total,
@@ -179,20 +201,29 @@ export function createMock(opts = {}) {
       }
       case 'GET /api/lists':
         return { status: 200, body: {
-          sources: st.sources.map((s, i) => ({ ...s, meta: { valid: i ? 0 : 91974, invalid: 0, bytes: i ? 0 : 2770000,
+          sources: st.sources.map((s, i) => ({ ...s, kb: kbOf(s), meta: { valid: i ? 0 : 91974, invalid: 0, bytes: i ? 0 : 2770000,
             http: 200, checked_at: t0 - 600, updated_at: i ? 0 : t0 - 3600, error: i ? 'HTTP 404' : '', sha256: 'ab'.repeat(32) } })),
-          max_sources: 4, update_enabled: st.settings.update_enabled, update_interval_h: st.settings.update_interval_h, update_hour: st.settings.update_hour,
+          catalog: OFFERED.map(({ on, ...c }) => c), max_sources: 4, update_enabled: st.settings.update_enabled, update_interval_h: st.settings.update_interval_h, update_hour: st.settings.update_hour,
           db: dbBody(), update: updateBody() } };
       case 'POST /api/lists': {
+        if (body.seen) {
+          if (st.alert.kind === 'dropped') st.alert = { kind: 'none', list: '', since: 0 };
+          return ok('message closed');
+        }
         if (body.sources) {
           if (body.sources.length > 4) return fail(400, 'at most 4 sources');
           for (const s of body.sources) if (!/^https:\/\/./.test(s.url)) return fail(400, 'only https:// URLs are allowed');
-          st.sources = body.sources;
+          if (st.trial) return fail(400, 'not saved: an update is running, try again when it is finished');
+          const need = body.sources.filter(s => s.enabled).reduce((n, s) => n + kbOf(s), 0);
+          if (need > FIT_KB) return fail(400, 'not saved: the selected lists need about ' + need + ' KB, the database holds ' + FIT_KB + ' KB. Switch some lists off');
+          const isNew = s => s.enabled && !st.sources.some(o => o.enabled && o.url === s.url && o.format === s.format && o.wildcard === s.wildcard);
+          st.wasTrial = body.sources.some(isNew);
+          if (st.wasTrial) st.trial = { sources: body.sources, polls: 0 }; else st.sources = body.sources;
         }
         if ('update_enabled' in body) st.settings.update_enabled = body.update_enabled;
         if ('update_interval_h' in body) st.settings.update_interval_h = body.update_interval_h;
         if ('update_hour' in body) st.settings.update_hour = body.update_hour;
-        return ok('saved');
+        return ok(st.trial ? 'checking the new lists, they are saved if they fit' : 'saved');
       }
       case 'POST /api/update': st.updates++; return ok('update started');
       case 'GET /api/rules': return { status: 200, body: { allow: [...st.rules.allow], deny: [...st.rules.deny], max: 256 } };
@@ -287,7 +318,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   createServer(async (req, res) => {
     if (req.url.startsWith('/api/')) {
       let body = '';
-      for await (const c of req) body += c;
+      try { for await (const c of req) body += c; } catch { return; } /* client gave up */
       const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k.toLowerCase(), v]));
       const r = mock.handle(req.method, req.url, headers, body);
       res.writeHead(r.status, { 'Content-Type': 'application/json' });

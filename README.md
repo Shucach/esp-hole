@@ -17,7 +17,7 @@ EspHole is a DNS server for the home network that runs on an ESP32 microcontroll
 - CNAME chain inspection: if an allowed domain leads to a blocked one through a CNAME, it is blocked.
 - TTL-aware cache (LRU, 3 slot classes), serve-stale (RFC 8767) when the upstream is unavailable.
 - Up to 3 upstream servers, retries with failover, marking a server as "down", SERVFAIL/REFUSED → another server, random IDs and response source checks (anti-spoofing).
-- Per-client rate limiting, on by default: 1000 queries / 60 s, then REFUSED until the period ends (Settings → DNS; 0 turns it off). Only clients from the local network are served (on by default).
+- Per-client rate limiting, on by default: 1000 queries / 60 s, then REFUSED until the period ends (Settings → DNS; 0 turns it off). Only clients from the local network are served (on by default). The DNS socket queue is limited in bytes: a flood of big junk packets is dropped on arrival and cannot take the memory a list update needs, while normal queries (a few dozen bytes) never wait for room.
 - Own names: `esphole` and `esphole.lan` → device IP (and the reverse PTR).
 - Canary domains (`use-application-dns.net`, iCloud Private Relay) → NXDOMAIN, so that browsers do not bypass the filter via DoH.
 - Reverse lookups for private networks are not forwarded outside (bogus-priv).
@@ -110,7 +110,7 @@ If the board does not enter download mode: hold BOOT, press and release RESET, r
 |---|---|---|---|
 | nvs | 0x9000 | 24 KB | settings, Wi-Fi, password hash, source metadata |
 | phy_init | 0xF000 | 4 KB | radio calibration |
-| factory | 0x10000 | 1.13 MB | firmware (~1.04 MB, 8 % free) |
+| factory | 0x10000 | 1.13 MB | firmware (~1.05 MB, 7 % free) |
 | rules | 0x130000 | 64 KB | NVS with the allow/deny rules |
 | coredump | 0x140000 | 64 KB | dump after a crash |
 | bl_a | 0x150000 | 1.34 MB | blocklist database slot A |
@@ -194,7 +194,7 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 | GET | `/api/log?n=&before=&filter=blocked\|allowed&q=` | query log |
 | POST | `/api/log/clear`, `/api/cache/flush` | clearing |
 | GET/POST | `/api/settings` | settings |
-| GET/POST | `/api/lists` | list sources + schedule |
+| GET/POST | `/api/lists` | list sources, built-in catalog, schedule; new lists are stored only after a successful build (`update.trial`, `update.result`) |
 | POST | `/api/update` `{force}` | start an update |
 | GET | `/api/rules`; POST `{list,op:add\|remove\|set,domain\|text}` | rules |
 | POST | `/api/blocking` `{enabled,pause}` | on / off / pause |
@@ -225,7 +225,7 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 | Path | Contents |
 |---|---|
 | `components/eh_core/` | platform-independent core: `domain` (normalization, list parser), `bldb` (on-flash database format), `gravity` (A/B slots), `dns_msg` (DNS parser/generator), `dns_engine` (server, forwarder), `dns_cache`, `rules`, `qlog` (log and statistics), `plat_esp.c` (FreeRTOS adapter) |
-| `components/eh_app/` | application logic without hardware dependencies: `settings`, `settings_json`, `jw` (JSON writer), `netutil`, `auth` (sessions, login limiting), `upd_policy` (update schedule and limits), `ui_logic` |
+| `components/eh_app/` | application logic without hardware dependencies: `settings`, `settings_json`, `jw` (JSON writer), `netutil`, `auth` (sessions, login limiting), `upd_policy` (update schedule, limits, capacity check), `catalog` (built-in lists), `ui_logic` |
 | `main/` | ESP-IDF part: `config` (NVS), `wifi_mgr`, `time_sync` (SNTP), `storage` (flash partitions), `updater`, `web`, `console`, `monitor`, `app_main` |
 | `web/` | static UI (HTML/JS/CSS), gzipped and embedded into the firmware at build time |
 | `host/` | core tests on macOS/Linux (ASan/UBSan) and `eh_server`, the same core running as a DNS server on a PC |
@@ -233,7 +233,9 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 
 **Blocklist database (bldb).** Domains are stored as "reversed" keys (`ads.example.com` → `com.example.ads`, a wildcard has a trailing dot), sorted and stored in blocks of 64 keys: each key only as the difference to the previous one, in a static prefix code (≈ 5–7 bytes per domain instead of ≈ 20). A lookup is a binary search over the block index plus linear decoding of one block, straight from memory-mapped flash, with **0 bytes of RAM** used for the database. Building: keys are collected in a RAM arena (up to 64 KB, sized to the free memory), sorted and written as sorted runs to the inactive slot; after the commit (the header with the CRC is written last) the database is already usable, and then a k-way merge into the other slot compacts it (StevenBlack: 630 KB of runs → 440 KB). Flash is written only when the lists have really changed.
 
-**Capacity (C3, 1.34 MB slot):** the limit is the runs phase (≈ 7–8 bytes/domain); depending on the list this gives ≈ 165–195 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). Measured with the real lists: StevenBlack unified (~92 thousand) takes 45 % of the slot, HaGeZi Light 49 %, HaGeZi Multi Normal (~180 thousand) 92 %; OISD big and HaGeZi Pro (more than 215 thousand) fit only on the S3 profile (2.9 MB slot). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
+**Built-in lists and the capacity check.** The *Blocklists* page offers a catalog of well-known lists with a short description and the space each one takes (only those that fit into the slot of the board); a new device starts with StevenBlack, EasyPrivacy and HaGeZi Fake (~145 thousand domains, 77 % of a C3 slot, so there is room for the lists to grow), the rest is switched on as needed, up to 4 lists at a time on the C3 (8 on the S3), own URLs included. A selection that is known to be too big is refused at once. Any other new list is first downloaded and built into the inactive slot, and the selection is **stored only if that worked**; otherwise the settings, the database and the schedule stay as they were. If stored lists outgrow the slot later, the old database stays active, the next attempt is a day later, and a message on every page of the web interface (and in the console `status`) waits until the administrator switches a list off; it survives restarts and disappears only when an update works again. On a device without any database the list that did not fit is switched off, so that the others still work, and the message says which one.
+
+**Capacity (C3, 1.34 MB slot):** the limit is the runs phase (≈ 7–8 bytes/domain); depending on the list this gives ≈ 165–195 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). Measured with the real lists: StevenBlack unified (~92 thousand) takes 45 % of the slot, HaGeZi Light 49 %, HaGeZi Multi Normal (~180 thousand) 92 % as plain domains. The Adblock-style versions used by the catalog also block all subdomains and take more: Light 60 %, Multi does not fit; OISD big and HaGeZi Pro (more than 215 thousand) fit only on the S3 profile (2.9 MB slot). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
 
 **Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~22 KB of heap stays free (measured, also with the user rules filled up). With many user rules the update falls back to the smallest arena (22 KB) and a smaller reserve; if even that does not fit, the update ends with "not enough RAM: N KB short" and the previous database stays active.
 

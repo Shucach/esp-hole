@@ -7,8 +7,8 @@ _Update after every work session: date, what changed, what was verified, numbers
 Full firmware feature set implemented for the C3 base profile; S3 profile compiles from the same code. **Runs on the ESP32-C3 SuperMini**: Wi-Fi client mode, SNTP and the full HTTPS list update (StevenBlack, 91,974 domains) work. DNS over the LAN not tested yet.
 
 ### Verified
-- C3 build: app 0x10A4E0 of 0x120000 (8 % free); DRAM static ~125 KB of 321 KB. No warnings.
-- S3 build: app 0xFDDB0 of 0x200000 (50 % free).
+- C3 build: app 0x10C300 of 0x120000 (7 % free); DRAM static ~125 KB of 321 KB. No warnings.
+- S3 build: app 0xFF9B0 of 0x200000 (50 % free).
 - `tools/run_tests.sh`: all green.
   - Host tests: 4184 checks with the real StevenBlack list, 0 failures (ASan/UBSan). Covers every eh_core module incl. dns_engine end-to-end over sockets with scripted fake upstreams, gravity A/B with flash fault injection, qlog, and all of eh_app. Real list: 91,974 domains, all found, no false positives; 200k-iteration fuzz.
   - Coverage (eh_core + eh_app): lines 95.6 %, functions 100 %, branches 82.8 % (lowest: dns_engine branches 78 %, settings/settings_json branches ~70 %).
@@ -35,11 +35,12 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
 
 ## Known risks / limits
 - C3 capacity depends on the list, the RUNS phase is the limit (format v3, 0x158000 slot, host builder, 22-32 KB arena, 2026-12-20): StevenBlack 91,974 = 45 % of the slot, HaGeZi Light 92,880 = 49 %, OISD small 68,909 = 40 %, HaGeZi Multi 179,507 = 92 %; OISD big stops at 193k and HaGeZi Pro at 200k keys (do not fit). Bigger lists → S3.
-- UDP bursts on the C3: 30 simultaneous queries lose ~10 % even for cached/blocked names (cause not analysed, probably RX queue/Wi-Fi buffers); clients retransmit.
+- UDP bursts on the C3: queries sent in the same instant are limited by the Wi-Fi receive buffers (`CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM`, now 32): of 50 at once ~40 get in, the rest is lost before the DNS task and the client retries (with 5 ms gaps 50/50). Only safe together with the byte limit of the DNS queue (`EH_DNS_UDP_QUEUE_KB`, C3 6 KB, S3 16 KB): without it 32 or 40 buffers left 0.8 KB of heap under a flood of big packets during a list update.
+- Flood of 1400-byte junk packets from one LAN host (measured 2026-12-20 on 1.1.0): up to ~1000 packets/s (11 Mbit/s) every real query is answered (median 46 ms); at 2000/s some need retries; at full Wi-Fi speed the radio is jammed and nothing gets through (any firmware). During a list update under such a flood the lowest free heap is ~10 KB (before the queue limit: 4.6 KB with 24 buffers). Pausing the download when the heap is low was considered and left out: the DNS task already has priority and the download's memory is fixed, so it would only slow updates.
 - Sort arena shrinks when heap is low; below `UPD_MIN_ARENA` (22 KB = 98 runs for StevenBlack, 195 for HaGeZi Multi, limit 224) the update is refused before downloading. With user rules filled up (12 KB) the C3 has 69 KB free after the handshake, the minimum is 60 KB.
 - httpd is a single task: a stalled client can keep the web UI waiting for up to 5 s per connection (`CLIENT_WAIT_MS` in web.c), so several of them still slow it down. DNS is not affected.
 - Automatic update at a local hour (default 03:00, `update_hour`), see `upd_next_due`. The actual unattended 03:00 run has not been observed on the device yet (schedule verified via console `status`); after the first field trial there was no trace of a check on 2026-12-20 03:00, see History.
-- App partition only 8 % free on C3 (0x10A4E0 of 0x120000).
+- App partition only 7 % free on C3 (0x10C300 of 0x120000).
 - Blocklist lookup on the C3 (bare benchmark, no Wi-Fi, StevenBlack, v2 → v3): merged 59 → 122 us (max 0.38 ms); while the database is still in runs a miss takes 4.6 → 12.4 ms (max 17 ms), but that phase is shorter (compaction 15.1 → 7.2 s). HaGeZi Multi: merged 166 us, in runs 23 ms (max 34 ms) for 18.7 s.
 - httpd: 28 of 32 URI handlers used; `LWIP_MAX_SOCKETS` 20 (estimated use ~13).
 - Settings format changes reset non-Wi-Fi settings to defaults (no migration code yet; nothing released).
@@ -103,3 +104,20 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
   - `device_test.py` with the password: 70/70 (every API endpoint, burst of 50).
   - HaGeZi Multi downloaded on the board: 179,507 domains, 79 s in total (download 54 s, compaction 25 s), 1222 of 1376 KB, lowest free heap 35.6 KB, no query lost in 735 (uncached median/p95 49.5/175 ms meanwhile). Then back to StevenBlack.
   - Not verified: the pages in a real browser against the board, the unattended 03:00 update. Released as v1.0.0.
+- 2026-12-20 (built-in lists + capacity check; flashed and measured on the C3):
+  - Catalog of 14 lists (`eh_app/catalog.c`; the C3 offers 12, TIF medium and Multi only fit an S3), offered on the Blocklists page with a description and the share of the space. New devices: StevenBlack + EasyPrivacy + HaGeZi Fake (77 % of a C3 slot, 3 of 4 places). Existing devices keep their stored lists (settings layout unchanged), the rest of the catalog shows up switched off.
+  - New lists are stored only after a successful build (`updater_try_sources`), known oversize is refused before any download (`upd_fits`, limit 97 % of the slot), also on import. Retry after "does not fit" is 24 h instead of 15 min; without any database the list that did not fit is switched off and the rest is built.
+  - Measured with the real builder, C3 slot, 22 KB arena: StevenBlack 45 %, EasyPrivacy 27 %, both 72 %; + HaGeZi Fake + SmartTV 78 %; StevenBlack + OISD small 93 %; HaGeZi Pro mini 77 %, TIF mini 71 %, Phishing Army 84 %. Do not fit: TIF medium, HaGeZi Multi (Adblock-style), AdGuard DNS filter, StevenBlack + any of TIF mini / Phishing Army / HaGeZi Light.
+  - Wildcard keys cost ~1.7 bytes more each in the database (HaGeZi Light 49 % as plain domains, 60 % Adblock-style): a cheaper code for the trailing dot would be a new bldb format, not done.
+  - Message for the admin when the stored lists do not fit any more (kept in NVS, banner on every page, console `status`). Run on the board with a temporary firmware whose slots look like 576 KB (patched copy outside the repository): StevenBlack over the limit after 32 s, old database in use, 148 blocked names asked meanwhile without a miss, message still there after a restart and after flashing the normal firmware, a second failure does not write flash again.
+  - Tests: 23817 host checks, 19 UI tests, C3 and S3 builds green; page looked at in headless Chrome (500, 920, 1100 px, dark/light) against the mock.
+  - On the board (flashed with `app-flash`, settings, lists, rules and database survived), ~4 DNS queries/s during every run, none lost, none failed, blocking never interrupted:
+    - Phishing Army alone 149,738 domains in 66 s; StevenBlack + OISD small 160,883 in 89 s (140 runs, 1269 of 1376 KB); StevenBlack + EasyPrivacy + HaGeZi Fake + SmartTV 143,995 in 70 s. TLS to github, firebog, jsdelivr, oisd and phishing.army works, several sources in one update work.
+    - Not saved, lists, database and schedule unchanged: HaGeZi Pro by its own URL (`database capacity exceeded`, 62 s), HTTP 404, HTTP 403. Switching lists off: stored at once, rebuilt by the next tick.
+    - `/api/reboot` while the second list was being written: the old lists and the old database are there, no rebuild after the boot.
+    - DNS median 25-34 ms, p95 55-188 ms; worst 1.9 s (StevenBlack + OISD), cause not analysed. Lowest free heap 26.9 KB over all runs.
+    - `device_test.py` with the password 72/72 (first build), without it 34/34 (final build).
+  - Browser (Chrome on the Mac, v1.1.0 code on the board): message on the dashboard and the lists page, 12 lists offered, oversize selection refused by the page, the three default lists switched on through the page (trial 86 s, 143,544 domains, 791 KB = 57 % after compaction), message gone after that update, no script or CSP errors.
+  - Version 1.1.0 (`PROJECT_VER`) on the board with bootloader and partition table: settings, Wi-Fi, password and database kept, served files = repository, no error in the serial log.
+  - DNS queue limit + 32 Wi-Fi receive buffers, the same measurement on four builds (release before / queue with 24, 32, 40 buffers): latency unchanged everywhere (cached median 6 ms, blocked 5 ms, forwarded 31 ms); 50 queries at once ~25 / 31 / 40 / 34 answered without retries; lowest heap during an update under a junk flood 4.6 / 12.3 / 10.4 / 14.1 KB (one run each); queries answered during that update 89 / 98.6 / 97 / 99 %. `device_test.py` without password 36/36 three times in a row (new check: queries during 500 junk packets/s).
+  - Not verified: a real power cut during a trial (only a software restart), switching a list off on a device without a database (decisions host-tested only), an update that fails for another reason for days (only `Last: ...` on the Blocklists page, no banner), the unattended 03:00 update, S3 hardware.

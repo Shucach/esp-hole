@@ -291,6 +291,20 @@ def test_api(api, password, contract):
     check(st == 400 and j.get("ok") is False, "invalid rule rejected", st)
     st, j = api.call("/api/settings", {"hostname": "Bad_Name!"})
     check(st == 400 and "hostname" in j.get("error", ""), "invalid setting rejected", j)
+    # more built-in lists than the database holds: refused before any download, nothing stored
+    st, before = api.call("/api/lists")
+    pick, need = [], 0
+    for c in sorted(before.get("catalog", []), key=lambda c: -c["kb"])[:before.get("max_sources", 0)]:
+        pick.append({"name": c["name"], "url": c["url"], "enabled": True})
+        need += c["kb"]
+    if need > before.get("db", {}).get("fit_kb", 0) * 2:  # sizes drift: only if it is far too much
+        st, j = api.call("/api/lists", {"sources": pick})
+        check(st == 400 and "not saved" in j.get("error", ""), "lists that do not fit are refused", j)
+        st, after = api.call("/api/lists")
+        strip = lambda x: [(s["url"], s["enabled"]) for s in x.get("sources", [])]
+        check(strip(after) == strip(before), "stored lists unchanged after the refusal", strip(after))
+    else:
+        print("  skip: the catalog is not big enough to exceed this database")
     return status
 
 
@@ -330,6 +344,7 @@ def test_dns(dns, api, status, host_fixtures, blocked_domain):
     s.close()
     time.sleep(0.2)
     check(dns.udp("example.org") is not None, "still answering after malformed packets")
+    test_flood(dns)
 
     test_tcp_slow(dns)
 
@@ -446,6 +461,46 @@ def api_settings_hostname(api):
         return None
     st, j = api.call("/api/settings")
     return j.get("hostname") if st == 200 else None
+
+
+def test_flood(dns, seconds=3.0, pps=500):
+    """Big junk packets from one host (500 x 1400 B/s = 5.6 Mbit/s) must not
+    crowd out real queries asked meanwhile, each like a client (3 tries,
+    0.5 s apart). The C3 keeps up to ~1000/s; at full Wi-Fi speed the radio
+    itself is jammed and no firmware can answer."""
+    stop = time.time() + seconds
+    def junk():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        nxt = time.time()
+        while time.time() < stop:
+            nxt += 1 / pps
+            try:
+                s.sendto(os.urandom(1400), (dns.host, dns.port))
+            except OSError:
+                pass
+            if nxt > time.time():
+                time.sleep(nxt - time.time())
+        s.close()
+    t = threading.Thread(target=junk)
+    t.start()
+    asked = answered = 0
+    lat = []
+    keep, dns.timeout = dns.timeout, 0.5
+    try:
+        while time.time() < stop:
+            asked += 1
+            t0 = time.time()
+            if dns.udp(f"flood{asked}.example.com", retries=3) is not None:
+                answered += 1
+                lat.append(time.time() - t0)
+            time.sleep(0.05)
+    finally:
+        dns.timeout = keep
+        t.join()
+    worst = max(lat) if lat else 0
+    check(asked and answered == asked, f"answering during {pps} big junk packets/s: {answered}/{asked}, worst {worst * 1000:.0f} ms")
+    time.sleep(0.5)
+    check(dns.udp("example.org") is not None, "answering after the flood")
 
 
 def test_burst(dns, n):

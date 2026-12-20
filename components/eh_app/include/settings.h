@@ -83,7 +83,8 @@ uint32_t settings_sources_sig(const eh_settings_t *s);
 
 /* JSON: write all settings fields as members of the current object. */
 void settings_write_json(jw_t *w, const eh_settings_t *s);
-/* "sources": [...]; meta (EH_MAX_SOURCES entries) adds download info. */
+/* "sources": [...]; meta (EH_MAX_SOURCES entries) adds download info and the
+ * estimated size. */
 void settings_write_sources(jw_t *w, const eh_settings_t *s, const cfg_srcmeta_t *meta);
 
 /*

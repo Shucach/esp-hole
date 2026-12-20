@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "auth.h"
+#include "catalog.h"
 #include "cJSON.h"
 #include "json_in.h"
 #include "jw.h"
@@ -308,7 +309,7 @@ static void t_settings_validate(void)
     /* sources */
     BAD(strcpy(S.sources[1].url, "http://insecure.example/list"), "https");
     BAD(strcpy(S.sources[1].url, "https://"), "https");
-    BAD(S.sources[1].enabled = 1, "URL is empty");
+    BAD(S.sources[EH_MAX_SOURCES - 1].enabled = 1, "URL is empty");
     BAD(S.sources[0].format = 4, "format");
     BAD(strcpy(S.sources[0].name, "tab\there"), "invalid characters");
     BAD(strcpy(S.sources[0].url, "https://x.example/a b"), "invalid characters");
@@ -410,6 +411,7 @@ static void t_settings_json(void)
     strcpy(a.ntp[0], "ntp.example");
     strcpy(a.ntp[1], "");
     strcpy(a.tz, "UTC0");
+    memset(&a.sources[1], 0, 2 * sizeof(a.sources[1])); /* default lists: no leftovers for memcmp */
     strcpy(a.sources[1].name, "Second <list>");
     strcpy(a.sources[1].url, "https://lists.example/ads.txt");
     a.sources[1].enabled = 1;
@@ -950,6 +952,7 @@ static void t_upd(void)
     /* database vs. configured sources */
     eh_settings_t s;
     settings_defaults(&s, 34);
+    memset(&s.sources[1], 0, 2 * sizeof(s.sources[1])); /* one list is enough here */
     cfg_srcmeta_t meta[EH_MAX_SOURCES];
     memset(meta, 0, sizeof(meta));
     CHECK(!upd_db_matches(&s, meta, true)); /* never downloaded */
@@ -960,6 +963,7 @@ static void t_upd(void)
     strcpy(s.sources[0].url, "https://other.example/list");
     CHECK(!upd_db_matches(&s, meta, true)); /* URL changed */
     settings_defaults(&s, 34);
+    memset(&s.sources[1], 0, 2 * sizeof(s.sources[1]));
     s.sources[0].enabled = 0;
     CHECK(!upd_db_matches(&s, meta, true)); /* disabled but still in the DB */
     meta[0].url_hash = 0;
@@ -984,6 +988,205 @@ static void t_upd(void)
     CHECK_EQ_INT(upd_next_due(false, 0, 24, -1, now + 900, now), now + 900);             /* backoff wins */
     CHECK_EQ_INT(upd_next_due(true, now, 1, -1, now + 900, now), now + 3600);
     test_update_hour();
+}
+
+/* ---- built-in lists and the capacity check ------------------------------ */
+
+#define C3_SLOT 0x158000u
+#define S3_SLOT 0x2E8000u
+
+static void pick(cfg_source_t *src, const char *url)
+{
+    memset(src, 0, sizeof(*src));
+    strcpy(src->name, "x");
+    strcpy(src->url, url);
+    src->enabled = 1;
+}
+
+static const char *cat_url(const char *name)
+{
+    int n;
+    const catalog_entry_t *c = catalog_get(&n);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(c[i].name, name) == 0) {
+            return c[i].url;
+        }
+    }
+    CHECK(!"no such list in the catalog");
+    return "";
+}
+
+static void t_catalog(void)
+{
+    int n;
+    const catalog_entry_t *c = catalog_get(&n);
+    CHECK(n >= 10);
+    for (int i = 0; i < n; i++) {
+        CHECK(strlen(c[i].name) < sizeof(((cfg_source_t *)0)->name));
+        CHECK(strlen(c[i].url) < sizeof(((cfg_source_t *)0)->url));
+        CHECK(upd_url_ok(c[i].url) && c[i].about[0] && c[i].domains > 0 && c[i].kb > 0);
+        CHECK(catalog_find(c[i].url) == &c[i]); /* no URL twice */
+        CHECK(c[i].kb <= upd_fit_kb(S3_SLOT));
+    }
+    CHECK(catalog_find("https://lists.example/x") == NULL);
+
+    sbuf_t b;
+    wbegin(&b);
+    catalog_write_json(&s_w, upd_fit_kb(S3_SLOT));
+    wend(&b);
+    cJSON *j = cJSON_Parse(b.buf);
+    const cJSON *arr = cJSON_GetObjectItem(j, "catalog");
+    CHECK_EQ_INT(cJSON_GetArraySize(arr), n);
+    CHECK_EQ_STR(json_str(cJSON_GetArrayItem(arr, 0), "url"), c[0].url);
+    CHECK_EQ_STR(json_str(cJSON_GetArrayItem(arr, 0), "about"), c[0].about);
+    cJSON_Delete(j);
+    free(b.buf);
+
+    /* a C3 does not offer what it can never hold */
+    wbegin(&b);
+    catalog_write_json(&s_w, upd_fit_kb(C3_SLOT));
+    wend(&b);
+    CHECK(strstr(b.buf, "HaGeZi TIF medium") == NULL);
+    CHECK(strstr(b.buf, "HaGeZi Multi") == NULL);
+    CHECK(strstr(b.buf, "Phishing Army") != NULL);
+    j = cJSON_Parse(b.buf);
+    CHECK_EQ_INT(cJSON_GetArraySize(cJSON_GetObjectItem(j, "catalog")), n - 2);
+    cJSON_Delete(j);
+    free(b.buf);
+}
+
+static void t_fit(void)
+{
+    char err[160];
+    cfg_srcmeta_t meta[EH_MAX_SOURCES];
+    cfg_source_t a[EH_MAX_SOURCES], b[EH_MAX_SOURCES];
+    eh_settings_t d;
+    memset(meta, 0, sizeof(meta));
+    CHECK_EQ_INT(upd_fit_kb(C3_SLOT), 1334);
+
+    /* a new device starts with three lists and at least a fifth of the slot free */
+    settings_defaults(&d, 34);
+    CHECK_EQ_STR(d.sources[0].name, "StevenBlack");
+    CHECK_EQ_STR(d.sources[1].name, "EasyPrivacy");
+    CHECK_EQ_STR(d.sources[2].name, "HaGeZi Fake");
+    CHECK(!d.sources[3].url[0]); /* one place is free */
+    uint32_t def = 0;
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        def += d.sources[i].enabled ? upd_source_kb(&d.sources[i], meta) : 0;
+    }
+    CHECK(def > 1000 && def <= C3_SLOT / 1024 * 8 / 10);
+    CHECK(upd_fits(d.sources, meta, C3_SLOT, err, sizeof(err)));
+
+    /* measured: these two fail with "database capacity exceeded" on a C3 */
+    memset(a, 0, sizeof(a));
+    pick(&a[0], cat_url("StevenBlack"));
+    pick(&a[1], cat_url("Phishing Army Extended"));
+    CHECK(!upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+    CHECK_EQ_STR(err, "not saved: the selected lists need about 1765 KB, the database holds 1334 KB. "
+                      "Switch some lists off");
+    CHECK(upd_fits(a, meta, S3_SLOT, err, sizeof(err)));
+    a[1].enabled = 0; /* disabled lists take no space */
+    CHECK(upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+    pick(&a[1], cat_url("OISD small")); /* measured: 93 % */
+    CHECK(upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+    pick(&a[1], cat_url("HaGeZi TIF medium"));
+    a[0].enabled = 0;
+    CHECK(!upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+
+    /* the last download corrects the size, wherever its metadata is */
+    const catalog_entry_t *sb = catalog_find(cat_url("StevenBlack"));
+    pick(&a[0], sb->url);
+    meta[2].url_hash = upd_url_hash(sb->url);
+    meta[2].valid = sb->domains * 2;
+    CHECK_EQ_INT(upd_source_kb(&a[0], meta), sb->kb); /* never finished: not used */
+    meta[2].updated_at = 1;
+    CHECK_EQ_INT(upd_source_kb(&a[0], meta), sb->kb * 2);
+    /* own lists: unknown until downloaded, then a lower bound */
+    pick(&a[0], "https://lists.example/x");
+    CHECK_EQ_INT(upd_source_kb(&a[0], meta), 0);
+    meta[1].url_hash = upd_url_hash(a[0].url);
+    meta[1].updated_at = 1;
+    meta[1].valid = 100000;
+    CHECK_EQ_INT(upd_source_kb(&a[0], meta), 489);
+    meta[1].valid = UINT32_MAX; /* no overflow */
+    CHECK(!upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+
+    /* only lists that were not in use are tried first */
+    memset(a, 0, sizeof(a));
+    pick(&a[0], "https://a.example/1");
+    pick(&a[1], "https://a.example/2");
+    memcpy(b, a, sizeof(a));
+    CHECK(!upd_needs_trial(a, b));
+    strcpy(b[0].name, "renamed");
+    b[1].enabled = 0;
+    CHECK(!upd_needs_trial(a, b));
+    CHECK(upd_needs_trial(b, a)); /* switched on again: it may have grown */
+    memset(b, 0, sizeof(b));
+    CHECK(!upd_needs_trial(a, b)); /* all removed */
+    b[0] = a[1];
+    b[1] = a[0];
+    CHECK(!upd_needs_trial(a, b)); /* other order */
+    b[0].wildcard = 1;
+    CHECK(upd_needs_trial(a, b));
+    b[0] = a[1];
+    b[0].format = LIST_FMT_HOSTS;
+    CHECK(upd_needs_trial(a, b));
+    b[0] = b[1]; /* the same list twice takes twice the space */
+    CHECK(upd_needs_trial(a, b));
+    pick(&b[0], "https://a.example/3");
+    CHECK(upd_needs_trial(a, b));
+    b[0].enabled = 0; /* a new list that is off */
+    CHECK(!upd_needs_trial(a, b));
+
+    /* stored lists that grew: never lose all blocking */
+    CHECK(!upd_drop_source(a, true)); /* the old database stays */
+    CHECK(upd_drop_source(a, false));
+    a[0].enabled = 0;
+    CHECK(!upd_drop_source(a, false)); /* the only one */
+
+    /* too big is not a network problem: no retry every 15 minutes */
+    CHECK_EQ_INT(upd_retry_s(1, false), upd_backoff_s(1));
+    CHECK_EQ_INT(upd_retry_s(1, true), 24 * 3600);
+}
+
+static void t_alert(void)
+{
+    upd_alert_t a = {0};
+    CHECK_EQ_STR(upd_alert_name(a.kind), "none");
+    CHECK(!upd_alert_step(&a, UPD_EV_OK, "", 100));
+    CHECK(!upd_alert_step(&a, UPD_EV_SEEN, "", 100));
+
+    /* the lists grew: the message stays until an update works again */
+    CHECK(upd_alert_step(&a, UPD_EV_FULL, "EasyPrivacy", 100));
+    CHECK_EQ_STR(upd_alert_name(a.kind), "full");
+    CHECK_EQ_STR(a.list, "EasyPrivacy");
+    CHECK(!upd_alert_step(&a, UPD_EV_FULL, "EasyPrivacy", 200)); /* every night: no flash write */
+    CHECK(!upd_alert_step(&a, UPD_EV_SEEN, "", 200));            /* reading it solves nothing */
+    CHECK(upd_alert_step(&a, UPD_EV_FULL, "StevenBlack", 300));
+    CHECK_EQ_INT(a.since, 100);
+    CHECK_EQ_STR(a.list, "StevenBlack");
+    CHECK(upd_alert_step(&a, UPD_EV_OK, "", 400));
+    CHECK_EQ_INT(a.kind, UPD_ALERT_NONE);
+
+    /* lists switched off: stays after good updates, until the admin reacts */
+    CHECK(upd_alert_step(&a, UPD_EV_DROPPED, "One", 500));
+    CHECK(upd_alert_step(&a, UPD_EV_DROPPED, "Two", 600));
+    CHECK_EQ_STR(a.list, "One, Two");
+    CHECK_EQ_INT(a.since, 500);
+    CHECK(!upd_alert_step(&a, UPD_EV_OK, "", 700));
+    CHECK_EQ_STR(upd_alert_name(a.kind), "dropped");
+    for (int i = 0; i < 5; i++) { /* long names never overflow, whole names only */
+        upd_alert_step(&a, UPD_EV_DROPPED, "12345678901234567890123", 800);
+    }
+    CHECK_EQ_STR(a.list, "One, Two, 12345678901234567890123, 12345678901234567890123");
+    CHECK(upd_alert_step(&a, UPD_EV_SEEN, "", 900));
+    CHECK_EQ_INT(a.kind, UPD_ALERT_NONE);
+    CHECK_EQ_STR(a.list, "");
+    /* a new problem replaces the old message */
+    upd_alert_step(&a, UPD_EV_DROPPED, "One", 1000);
+    CHECK(upd_alert_step(&a, UPD_EV_FULL, "", 1100));
+    CHECK_EQ_INT(a.since, 1100);
+    CHECK_EQ_STR(a.list, "");
 }
 
 /* ---- button / LED / watchdog -------------------------------------------- */
@@ -1056,5 +1259,8 @@ void test_app(void)
     t_net_recv();
     t_auth();
     t_upd();
+    t_catalog();
+    t_fit();
+    t_alert();
     t_ui();
 }

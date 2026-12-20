@@ -29,7 +29,7 @@ EH_HOSTS=$SCRATCH/dl/hosts tools/run_tests.sh      # + real StevenBlack list tes
 
 Needs `dangerouslyDisableSandbox: true` (the host tests bind fake DNS servers on 127.0.0.1, the builds need the IDF toolchain). Logs: `host/build/test-logs/*.log`; a failed step prints its log tail.
 
-Last known results (2026-12-20): host **23679 checks** with the real list, 0 failures; API contract 13 endpoints / 171 members; web UI 14 tests; (2026-12-18) coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
+Last known results (2026-12-20): host **23820 checks** with the real list, 0 failures; API contract 13 endpoints; web UI 19 tests; (2026-12-18) coverage of `eh_core`+`eh_app`: lines 95.6 %, functions 100 %, branches 82.8 %.
 
 StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATCH/dl/hosts https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts`. Reference: 2.77 MB, 91,974 valid, 0 invalid, 6,834 ignored; runs ≈ 615 KB (45 runs, 48 KB arena); merged ≈ 443 KB.
 
@@ -44,7 +44,7 @@ StevenBlack list for `EH_HOSTS` (network → sandbox off): `curl -sSL -o $SCRATC
 | `eh_core/gravity.c` | `test_gravity.c` | A/B slots, build/abort/full/runs, reboot recovery, corruption fallback, concurrent readers, fault injection |
 | `eh_core/qlog.c` | `test_qlog.c` | ring, paging, filters, counters, tops, histogram (virtual clock) |
 | `eh_core/dns_engine.c` | `test_engine.c` | real UDP/TCP sockets against two scripted fake upstreams |
-| `components/eh_app/*` | `test_app.c` | settings defaults/validate/JSON round trip, jw, json_in (depth limit), netutil (incl. the receive budget), auth/lockout, updater policy, button/LED logic |
+| `components/eh_app/*` | `test_app.c` | settings defaults/validate/JSON round trip, jw, json_in (depth limit), netutil (incl. the receive budget), auth/lockout, updater policy, catalog and capacity check (`t_catalog`, `t_fit`), message for the admin (`t_alert`), button/LED logic |
 | `main/web.c` JSON output | `web/test/api_contract.json` → `tools/check_api_contract.py` | static: every member the UI reads is written by the handler |
 | `main/app_main.c` start-up order | `tools/check_init_order.py` (lists `NET_INIT`, `NEEDS_NET`, `NEEDS_BEFORE`) | static: nothing opens sockets before `wifi_mgr_start()` (lwIP "Invalid mbox" boot loop found on the first flash); also that the gravity build lock is a `plat_gate`, and that no code calls `cJSON_Parse` directly |
 | `web/app.js`, `web/index.html` | `web/test/ui.test.mjs` + `mock_device.mjs` | real page in jsdom against the mock |
@@ -70,6 +70,7 @@ Running pieces directly: `make -C host test [HOSTS=...]`, `make -C host coverage
 
 - `ui.test.mjs` loads the real `index.html` + `app.js` into jsdom with `fetch` routed to the mock. Covers first-run setup, login + lockout, every page, request bodies sent to the API, hostile strings rendered as text (XSS), 401 → login, export/import, logout.
 - `mock_device.mjs`: in-memory device with the same JSON as `main/web.c`; `state.requests` records every call for assertions. Also a dev server for UI work without hardware: `node web/test/mock_device.mjs 8080` → http://127.0.0.1:8080, password `adminpass` (`MOCK_FRESH=1` = first-run setup).
+- The mock reads the built-in lists from `components/eh_app/catalog.c` and imitates the trial of new lists: it ends at the second `/api/status` poll (the UI polls every 2 s), a URL containing `huge` does not fit.
 - jsdom gaps handled in the harness: named form controls (`form.ssid`) are shimmed; `File.text()` missing → tests use Node's `File`; windows are closed in `afterEach` after in-flight requests settle.
 - Pattern for a new UI feature: add the element to `index.html`, logic to `app.js`, the endpoint/fields to `mock_device.mjs` and `api_contract.json`, a test that clicks/submits and asserts both the DOM and `lastReq(ui, method, path).body`.
 
@@ -83,7 +84,7 @@ python3 tools/device_test.py 127.0.0.1 --dns-port 5354 --no-api --host-fixtures 
 
 `eh_server` fixtures: `cname-target.test-blocked.example`, `||wild-blocked.example^`, deny `*.user-blocked.example`, allow `allowed.wild-blocked.example`, netinfo 192.168.1.2/24 gw .1.
 
-`tools/device_test.py` (stdlib only): DNS (resolve, cache TTL, 0x20, canary, bogus-priv, type 65, TCP pipelining, TC→TCP, EDNS/EDE 15, malformed packets, a trickling TCP client, blocking, own hostname, temporary deny rule round trip via API) and web API (static files, auth gate, nested JSON, stalled/trickling clients, wrong password, login, every GET endpoint against `api_contract.json`, validation errors). It writes only a temporary deny rule `eh-devtest-*.example` and removes it. Verified against `eh_server` (23/23) and the mock (`--no-dns --http-port 8080 --password adminpass`, 42/42).
+`tools/device_test.py` (stdlib only): DNS (resolve, cache TTL, 0x20, canary, bogus-priv, type 65, TCP pipelining, TC→TCP, EDNS/EDE 15, malformed packets, a trickling TCP client, blocking, queries answered during 500 junk packets/s of 1400 B, own hostname, temporary deny rule round trip via API) and web API (static files, auth gate, nested JSON, stalled/trickling clients, wrong password, login, every GET endpoint against `api_contract.json`, validation errors). It writes only a temporary deny rule `eh-devtest-*.example` and removes it. Verified against `eh_server` (23/23) and the mock (`--no-dns --http-port 8080 --password adminpass`, 42/42).
 
 Manual dig: zsh does not word-split variables — use a function `D(){ dig @127.0.0.1 -p 5354 "$@"; }`. macOS dig 9.10 does not know `HTTPS`; use `type65`.
 
@@ -99,6 +100,8 @@ Manual dig: zsh does not word-split variables — use a function `D(){ dig @127.
 | `D -x 10.1.2.3` | NXDOMAIN (bogus-priv) |
 | `D example.com +tcp`, `D txt google.com +bufsize=512` | TCP answer; TC=1 → TCP retry |
 | `D ExAmPlE.CoM` | 0x20 case preserved |
+
+To see "lists do not fit" on a board without waiting for them to grow: copy the project to a temporary folder, set `.size` in `main/storage.c` to e.g. 0x90000, build and `app-flash` that copy, `update force` in the console, then flash the normal build again. The stored database survives as long as it is smaller than the faked size.
 
 ## 6. On-device checklist (ESP32-C3) — only after the user agreed to flash
 

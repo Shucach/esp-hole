@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "catalog.h"
 #include "domain.h"
 #include "plat.h"
 #include "upd_policy.h"
@@ -51,10 +52,16 @@ void settings_defaults(eh_settings_t *s, uint8_t tx_power_qdbm)
     strcpy(s->ntp[1], "time.google.com");
     strcpy(s->tz, "EET-2EEST,M3.5.0/3,M10.5.0/4"); /* Europe/Kyiv */
     dns_engine_default_config(&s->dns);
-    strcpy(s->sources[0].name, "StevenBlack");
-    strcpy(s->sources[0].url, "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts");
-    s->sources[0].enabled = 1;
-    s->sources[0].format = LIST_FMT_AUTO;
+    int n;
+    const catalog_entry_t *c = catalog_get(&n);
+    for (int i = 0, k = 0; i < n && k < EH_MAX_SOURCES; i++) {
+        if (c[i].on) {
+            snprintf(s->sources[k].name, sizeof(s->sources[k].name), "%s", c[i].name);
+            snprintf(s->sources[k].url, sizeof(s->sources[k].url), "%s", c[i].url);
+            s->sources[k].enabled = 1;
+            s->sources[k++].format = LIST_FMT_AUTO;
+        }
+    }
 }
 
 static bool valid_hostname(const char *h)

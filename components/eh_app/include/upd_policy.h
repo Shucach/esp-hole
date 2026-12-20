@@ -57,6 +57,11 @@ int upd_changed(int status, const char *etag, const char *last_modified, const c
 /* Delay before retry number `fails` (1 = first failure). */
 uint32_t upd_backoff_s(uint32_t fails);
 
+/* A list that does not fit will not fit 15 minutes later either: without this
+ * every retry would download everything and rewrite a whole slot for nothing. */
+#define UPD_RETRY_FULL_S (24 * 3600)
+uint32_t upd_retry_s(uint32_t fails, bool full);
+
 /* Delay after boot before flash is rewritten again, when the last
  * `interrupted` database writes never finished (crash, watchdog, power loss).
  * One interruption is retried at once; more back off like failures, so a
@@ -80,6 +85,59 @@ size_t upd_pick_arena(size_t want, size_t largest_block, size_t free_heap);
 /* Error text (below 64 characters) when no arena was possible: how much is
  * missing, and the user rules if they are a noticeable part of it. */
 void upd_no_ram_msg(char *err, size_t errlen, size_t largest_block, size_t free_heap, size_t rules_bytes);
+
+/* ---- does a selection of lists fit the database slot? ------------------- */
+
+/* Share of the slot that lists may take according to the estimate: they grow
+ * a little every day. */
+#define UPD_FIT_PERCENT 97
+uint32_t upd_fit_kb(uint32_t capacity); /* slot size in bytes -> limit in KB */
+
+/* Estimated database space of one list, 0 = unknown.  Built-in lists: the
+ * measured size, scaled to the last download.  Others: the last download with
+ * the fewest bytes per domain seen, so that nothing is refused by mistake. */
+uint32_t upd_source_kb(const cfg_source_t *src, const cfg_srcmeta_t meta[EH_MAX_SOURCES]);
+
+/* Check the enabled lists before downloading anything.  false: they cannot fit
+ * (*err says why).  true is no guarantee, see upd_needs_trial. */
+bool upd_fits(const cfg_source_t src[EH_MAX_SOURCES], const cfg_srcmeta_t meta[EH_MAX_SOURCES], uint32_t capacity,
+              char *err, size_t errlen);
+
+/* Does `new_src` contain an enabled list that is not enabled in `old_src` the
+ * same way?  Then it is built first and stored only if that worked.  Switching
+ * lists off needs no trial: a part of what fits always fits. */
+bool upd_needs_trial(const cfg_source_t old_src[EH_MAX_SOURCES], const cfg_source_t new_src[EH_MAX_SOURCES]);
+
+/* The stored lists do not fit (they grew).  With a database the old one simply
+ * stays.  Without one nothing would be blocked at all: true = switch the list
+ * off that did not fit and build the rest. */
+bool upd_drop_source(const cfg_source_t src[EH_MAX_SOURCES], bool db_valid);
+
+/*
+ * What the admin has to know and decide, kept in flash until then:
+ * FULL: the stored lists grew and do not fit any more, the old database stays
+ * in use.  Goes away only when an update works again.
+ * DROPPED: there was no database, so lists that did not fit were switched off.
+ * Goes away when the admin confirms it or changes the lists.
+ */
+enum { UPD_ALERT_NONE = 0, UPD_ALERT_FULL, UPD_ALERT_DROPPED };
+
+typedef struct {
+    uint8_t kind;
+    char list[63]; /* name(s), may be empty */
+    int64_t since; /* epoch */
+} upd_alert_t;
+
+typedef enum {
+    UPD_EV_OK,      /* the stored lists are up to date */
+    UPD_EV_FULL,    /* the stored lists do not fit; list = where it ended */
+    UPD_EV_DROPPED, /* `list` was switched off */
+    UPD_EV_SEEN,    /* the admin confirmed or changed the lists */
+} upd_event_t;
+
+/* true: *a changed and has to be stored (no flash write every night). */
+bool upd_alert_step(upd_alert_t *a, upd_event_t ev, const char *list, int64_t now);
+const char *upd_alert_name(uint8_t kind);
 
 /* Does the active database (db_valid) come from exactly the enabled sources? */
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid);

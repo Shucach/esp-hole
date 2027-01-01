@@ -25,6 +25,9 @@ const char *net_ip4_str(uint32_t ip, char buf[16]);
 bool net_client_is_lan4(uint32_t ip, uint32_t ap_ip);
 /* IPv6: link-local, ULA, or an IPv4-mapped address that passes the above. */
 bool net_client_is_lan6(const uint8_t a[16], uint32_t ap_ip);
+/* Number that stands for an IPv6 client in the login lockout: the address of
+ * an IPv4-mapped one, else its /64 (a host can use any address in it). */
+uint32_t net_client_key6(const uint8_t a[16]);
 
 /*
  * Receive for a server that handles one request at a time (esp_http_server): a

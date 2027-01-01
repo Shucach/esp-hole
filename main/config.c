@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "fw_update.h"
 #include "gravity.h"
 #include "mbedtls/pkcs5.h"
 #include "nvs.h"
@@ -20,6 +21,7 @@
 #include "rules.h"
 #include "sdkconfig.h"
 #include "time_sync.h"
+#include "updater.h"
 #include "wifi_mgr.h"
 
 static const char *TAG = "config";
@@ -128,10 +130,14 @@ void config_apply(const eh_settings_t *s)
 
 esp_err_t config_set(const eh_settings_t *in, char *err, size_t errlen)
 {
-    eh_settings_t *s = malloc(sizeof(*s));
+    eh_settings_t *s = malloc(2 * sizeof(*s)); /* too big for the console's stack */
     if (!s) {
+        if (err) {
+            snprintf(err, errlen, "not saved: out of memory");
+        }
         return ESP_ERR_NO_MEM;
     }
+    eh_settings_t *old = s + 1;
     *s = *in;
     s->version = EH_SETTINGS_VERSION;
     s->size = sizeof(*s);
@@ -139,6 +145,13 @@ esp_err_t config_set(const eh_settings_t *in, char *err, size_t errlen)
     if (!config_validate(s, err, errlen)) {
         free(s);
         return ESP_ERR_INVALID_ARG;
+    }
+    if (fw_update_pending()) { /* the previous firmware may not understand the new record */
+        if (err) {
+            snprintf(err, errlen, "not saved: the new firmware is still being tested, try again in a minute");
+        }
+        free(s);
+        return ESP_ERR_INVALID_STATE;
     }
     nvs_handle_t h;
     esp_err_t r = nvs_open(NS, NVS_READWRITE, &h);
@@ -156,16 +169,15 @@ esp_err_t config_set(const eh_settings_t *in, char *err, size_t errlen)
         free(s);
         return r;
     }
-    eh_settings_t old;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    old = s_cur;
+    *old = s_cur;
     s_cur = *s;
     xSemaphoreGive(s_lock);
     config_apply(s);
-    if (strcmp(old.ntp[0], s->ntp[0]) || strcmp(old.ntp[1], s->ntp[1])) {
+    if (strcmp(old->ntp[0], s->ntp[0]) || strcmp(old->ntp[1], s->ntp[1])) {
         time_sync_restart();
     }
-    wifi_mgr_settings_changed(&old, s);
+    wifi_mgr_settings_changed(old, s);
     free(s);
     return ESP_OK;
 }
@@ -207,6 +219,8 @@ esp_err_t config_wifi_set(const char *ssid, const char *pass)
     return r;
 }
 
+static volatile bool s_admin_known; /* a password was seen or set: no need to ask NVS again */
+
 static bool admin_load(admin_cred_t *c)
 {
     nvs_handle_t h;
@@ -221,8 +235,22 @@ static bool admin_load(admin_cred_t *c)
 
 bool config_admin_is_set(void)
 {
-    admin_cred_t c;
-    return admin_load(&c);
+    if (s_admin_known) {
+        return true;
+    }
+    /* Only "there is no such entry" means that the setup is open to everybody;
+     * a read error must not. */
+    nvs_handle_t h;
+    esp_err_t r = nvs_open(NS, NVS_READONLY, &h);
+    if (r == ESP_OK) {
+        size_t len = 0;
+        r = nvs_get_blob(h, "admin", NULL, &len);
+        nvs_close(h);
+    }
+    if (r == ESP_OK) {
+        s_admin_known = true;
+    }
+    return r != ESP_ERR_NVS_NOT_FOUND;
 }
 
 static int derive(const char *pw, const uint8_t salt[16], uint32_t iter, uint8_t out[32])
@@ -267,6 +295,9 @@ esp_err_t config_admin_set(const char *password)
             r = nvs_commit(h);
         }
         nvs_close(h);
+    }
+    if (r == ESP_OK) {
+        s_admin_known = true;
     }
     return r;
 }
@@ -431,12 +462,93 @@ esp_err_t config_alert_set(const upd_alert_t *a)
     return r;
 }
 
+void config_fw_rec_get(fw_rec_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    size_t len = sizeof(*r);
+    if (nvs_get_blob(h, "fwrec", r, &len) != ESP_OK || len != sizeof(*r) || r->state > FW_REC_ROLLED_BACK ||
+        !memchr(r->version, 0, sizeof(r->version)) || !memchr(r->from, 0, sizeof(r->from))) {
+        memset(r, 0, sizeof(*r));
+    }
+    nvs_close(h);
+}
+
+esp_err_t config_fw_rec_set(const fw_rec_t *rec)
+{
+    nvs_handle_t h;
+    esp_err_t r = nvs_open(NS, NVS_READWRITE, &h);
+    if (r == ESP_OK) {
+        r = nvs_set_blob(h, "fwrec", rec, sizeof(*rec));
+        if (r == ESP_OK) {
+            r = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    return r;
+}
+
+static bool get_flag(const char *key, bool dflt)
+{
+    uint8_t on = dflt;
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, key, &on);
+        nvs_close(h);
+    }
+    return on != 0;
+}
+
+static esp_err_t set_flag(const char *key, bool on)
+{
+    nvs_handle_t h;
+    esp_err_t r = nvs_open(NS, NVS_READWRITE, &h);
+    if (r == ESP_OK) {
+        r = nvs_set_u8(h, key, on);
+        if (r == ESP_OK) {
+            r = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    return r;
+}
+
+bool config_fw_auto_get(void)
+{
+    return get_flag("fwauto", true);
+}
+
+esp_err_t config_fw_auto_set(bool on)
+{
+    return set_flag("fwauto", on);
+}
+
+bool config_fw_pre_get(void)
+{
+    return get_flag("fwpre", false);
+}
+
+esp_err_t config_fw_pre_set(bool on)
+{
+    return set_flag("fwpre", on);
+}
+
 esp_err_t config_factory_reset(void)
 {
     ESP_LOGW(TAG, "factory reset");
-    gravity_erase_all();
+    /* Private data first: the database is locked while lists or firmware are
+     * downloaded, and the power may be cut before that ends. */
     nvs_flash_deinit_partition(RULES_PART);
     nvs_flash_erase_partition(RULES_PART);
     nvs_flash_deinit();
-    return nvs_flash_erase();
+    esp_err_t r = nvs_flash_erase();
+    if (updater_claim()) {
+        gravity_erase_all();
+    } else {
+        ESP_LOGW(TAG, "an update is running, the blocklist database (public data) stays");
+    }
+    return r;
 }

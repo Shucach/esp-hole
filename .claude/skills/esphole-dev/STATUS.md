@@ -2,13 +2,13 @@
 
 _Update after every work session: date, what changed, what was verified, numbers._
 
-## Current state (2026-12-20)
+## Current state (2026-12-31)
 
 Full firmware feature set implemented for the C3 base profile; S3 profile compiles from the same code. **Runs on the ESP32-C3 SuperMini**: Wi-Fi client mode, SNTP and the full HTTPS list update (StevenBlack, 91,974 domains) work. DNS over the LAN not tested yet.
 
 ### Verified
-- C3 build: app 0x10C300 of 0x120000 (7 % free); DRAM static ~125 KB of 321 KB. No warnings.
-- S3 build: app 0xFF9B0 of 0x200000 (50 % free).
+- C3 build: app 0x1128E0 of 0x140000 (15 % free); DRAM static ~125 KB of 321 KB. No warnings.
+- S3 build: app 0x103CE0 of 0x290000 (60 % free).
 - `tools/run_tests.sh`: all green.
   - Host tests: 4184 checks with the real StevenBlack list, 0 failures (ASan/UBSan). Covers every eh_core module incl. dns_engine end-to-end over sockets with scripted fake upstreams, gravity A/B with flash fault injection, qlog, and all of eh_app. Real list: 91,974 domains, all found, no false positives; 200k-iteration fuzz.
   - Coverage (eh_core + eh_app): lines 95.6 %, functions 100 %, branches 82.8 % (lowest: dns_engine branches 78 %, settings/settings_json branches ~70 %).
@@ -40,14 +40,16 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
 - Sort arena shrinks when heap is low; below `UPD_MIN_ARENA` (22 KB = 98 runs for StevenBlack, 195 for HaGeZi Multi, limit 224) the update is refused before downloading. With user rules filled up (12 KB) the C3 has 69 KB free after the handshake, the minimum is 60 KB.
 - httpd is a single task: a stalled client can keep the web UI waiting for up to 5 s per connection (`CLIENT_WAIT_MS` in web.c), so several of them still slow it down. DNS is not affected.
 - Automatic update at a local hour (default 03:00, `update_hour`), see `upd_next_due`. The actual unattended 03:00 run has not been observed on the device yet (schedule verified via console `status`); after the first field trial there was no trace of a check on 2026-12-20 03:00, see History.
-- App partition only 7 % free on C3 (0x10C300 of 0x120000).
+- C3 slot 0x140000: firmware 15 % free, blocklist 1280 KB (1376 KB before 1.2.0). The slot size is fixed for all devices in the field.
+- Weak Wi-Fi: new firmware that gets no connection within 5 minutes is rolled back although it may be fine (safe, but the update has to be repeated).
 - Blocklist lookup on the C3 (bare benchmark, no Wi-Fi, StevenBlack, v2 → v3): merged 59 → 122 us (max 0.38 ms); while the database is still in runs a miss takes 4.6 → 12.4 ms (max 17 ms), but that phase is shorter (compaction 15.1 → 7.2 s). HaGeZi Multi: merged 166 us, in runs 23 ms (max 34 ms) for 18.7 s.
-- httpd: 28 of 32 URI handlers used; `LWIP_MAX_SOCKETS` 20 (estimated use ~13).
+- httpd: 30 of 32 URI handlers used; `LWIP_MAX_SOCKETS` 20 (estimated use ~13).
 - Settings format changes reset non-Wi-Fi settings to defaults (no migration code yet; nothing released).
-- No firmware OTA (4 MB flash has no room for two app slots + two DB slots); updates via USB.
+- Upgrading from 1.1.0 or older needs one USB flash (new partition table); the stored allow/deny rules are lost with it (export/import).
+- Percentages of the C3 slot in entries before 2026-12-31 refer to 1376 KB.
 
 ## Backlog / ideas (not started)
-- OTA on S3 (8 MB) profile.
+- Wi-Fi TX power that adapts itself when the board does not get a connection (see 2026-12-31: 8.5 dBm failed where 15 dBm worked).
 - Listening on IPv6; DoT/DoH upstream (TLS memory on C3 is the constraint).
 - Per-client groups / per-client blocking disable.
 - Log persistence across reboot (flash wear trade-off).
@@ -121,3 +123,24 @@ Full firmware feature set implemented for the C3 base profile; S3 profile compil
   - Version 1.1.0 (`PROJECT_VER`) on the board with bootloader and partition table: settings, Wi-Fi, password and database kept, served files = repository, no error in the serial log.
   - DNS queue limit + 32 Wi-Fi receive buffers, the same measurement on four builds (release before / queue with 24, 32, 40 buffers): latency unchanged everywhere (cached median 6 ms, blocked 5 ms, forwarded 31 ms); 50 queries at once ~25 / 31 / 40 / 34 answered without retries; lowest heap during an update under a junk flood 4.6 / 12.3 / 10.4 / 14.1 KB (one run each); queries answered during that update 89 / 98.6 / 97 / 99 %. `device_test.py` without password 36/36 three times in a row (new check: queries during 500 junk packets/s).
   - Not verified: a real power cut during a trial (only a software restart), switching a list off on a device without a database (decisions host-tested only), an update that fails for another reason for days (only `Last: ...` on the Blocklists page, no banner), the unattended 03:00 update, S3 hardware.
+- 2026-12-31 (firmware update over the air, version 1.2.0, not released):
+  - Three equal slots that take turns for firmware and database, signed manifest in the latest GitHub release, restart on trial, self-check (Wi-Fi, DNS, web three times in a row within 5 minutes), otherwise the bootloader starts the previous firmware. Banner on every page, Firmware card in Settings, console `firmware`. Release tool `tools/release.py`; keys in `~/.config/esphole/` on the maintainer's Mac.
+  - Tests: 32619 host checks with the real list, 24 UI tests, 38 checks of the release tool, static checks, C3 and S3 builds without warnings. Changed on purpose: capacity limits in `test_app.c` and the mock (1334 -> 1241 KB usable), StevenBlack + OISD small does not fit a C3 any more, the default lists take 83 % of the slot (77 % before).
+  - On the C3 with a patched copy (throw-away keys, local release server, TX power 15 dBm; see esphole-testing section 5): refused as intended: no manifest, foreign signature, changed manifest, older version, other layout, damaged image, image of another version, stalled download. 1.2.0 -> 1.2.1: download 18 s, confirmed 30 s after the start, database kept, install/check/list update/reboot refused meanwhile. Failing self-check, `abort()` at start and a restart during the trial: back to 1.2.1 by itself each time, 11 s in total for the crash. Lowest free heap during a download 82-87 KB over plain HTTP, 72 KB over TLS.
+  - Full list update into the slot of the former firmware: 137,077 domains, 75 s, lowest free heap 33.6 KB.
+  - Real GitHub: firmware built as 1.0.9 fetched the genuine v1.1.0 image through TLS and its redirect in 27 s, started it, and was back after the next restart. The check with the real address and keys ends with "no update information", which is right for v1.1.0.
+  - Wi-Fi at the test place (RSSI -71): 1.1.0 and 1.2.0 with the stored 8.5 dBm mostly get no address for a minute or more; 15 dBm: 3 of 3 starts after 4.2 s.
+  - Page looked at in headless Chrome against the mock (375 and 1000 px, dark).
+  - Pre-releases: decided by the box on GitHub, no version suffix; option in Settings -> Firmware and `firmware prerelease on|off`, off by default. On the board against a local server: option off -> full release, on -> pre-release, off again -> offer withdrawn, tag without files / HTTP 403 / list cut off -> full release plus a note, box unticked -> offered as a full release; one pre-release installed and confirmed. The real GitHub API answers and is read (15 KB for two releases).
+  - Independent review by a QA agent (host harness with the real sources, no hardware): no way past signature, version or checksum, no power cut that makes a damaged image bootable. Fixed: factory reset during an installation (private data is erased first), download deadline against dripping connections (also for lists), release tool (update address, commit, SHA256SUMS), the installed version is the confirmed one, false "did not work" message, blocking switch during the trial, start-up hanging before the self-check, messages for other boards / USB-only pre-releases. Open on purpose: the self-check does not test HTTPS or the upstream, so a release that breaks the update function itself is not rolled back (test it as a pre-release first).
+  - On the board after these fixes: connection dripping 1 byte per 2 s cut at the limit (30 s in the test build), firmware without a self-check restarted by the timer and rolled back, normal update and list update (137,077 domains, lowest free heap 39 KB) fine, automatic check seen 230 s after the start. Factory reset during an update only by review and host harness (not run on the user's board).
+  - QA rounds (user wants the cycle: full run by a QA agent, fix, full run again until clean). Fixed from round 1 (old bugs), 3 and 4: setup after console `passwd`, shared upstream queries (leader/followers) with random rotating source ports, fair pending table, lockout per client with own entries for known clients, wildcards for odd names, third attempt, no schedule without lists, sessions 7 days at most, C3 build from a fresh checkout, deadline also for the TLS handshake (asynchronous open), withdrawn releases with pre-releases on, dead upstream marked down although clients repeat (`pend_nudge`), a single lost packet with one upstream down.
+  - A wait for transmit buffers in the reply path was tried and removed: ENOMEM of `sendto` mostly means that the address does not answer ARP, so one silent host could hold up all others.
+  - lwIP kept 10 MAC addresses only (all clients and the gateway): `ARP_TABLE_SIZE=20` in the top CMakeLists.txt. The queue stays 3 (with 1, a client asking A + AAAA + HTTPS loses answers). Somebody in the LAN who fakes addresses and asks for large cached answers can hold up to ~75 KB of heap for 5 s (37 KB with lwIP's default): accepted.
+  - Junk flood right after a restart: once (1 of 9 restarts) uncached queries got no answer for > 1.5 s in three rounds in a row. Not seen again in 28 restarts / 84 rounds with a trace (about 1300 forwarded, all answered) and a control query to 1.1.1.1. Cause not proven (short loss of the internet connection or a lost ARP answer of the gateway fit). The first answer to a client under flood can be lost while its MAC address is looked up (~50 ms), its repeat is answered.
+  - QA round 7 (2027-01-01), the full run on the final code: clean, no new findings. On the board with this code: update 1.2.0 -> 1.2.1 confirmed, a firmware that does not answer rolled back, list update 137,622 domains (lowest free heap 34 KB), `device_test.py` 4 of 5 runs 36/36. In the other one 49 of 50 burst queries were answered: that one query and its only repeat got no answer. Not seen in 14 further rounds of 50; cause not proven.
+  - **Next**: a small change and a first release through GitHub (version 1.2.1 or higher, `tools/release.py`): a complete update from a genuine signed release is not verified yet.
+  - Known: a withdrawn full release with the highest number hides a lower pre-release until it is turned back into a draft (README).
+  - Final build on the board, right after flashing: `device_test.py` 3 x 36/36, list update 137,633 domains, lowest free heap 34 KB, 84 of 84 forwarded queries answered.
+  - `device_test.py` without password: 36/36, but for about 10 minutes the junk flood check failed 4 times in a row on the same binary that passed 4 of 4 afterwards (A/B with 8.5 and 15 dBm: 7 of 8 passed, the failure was at 15 dBm; ping loss 0-8 %, router 0 %). Taken for radio conditions then; client repeats that waited for the upstream timeout had a part in it (fixed).
+  - Not verified: S3 hardware; the web page behind the login against the board; a real power cut (only software restarts and a crash); the daily check on its own; a complete update from a genuine signed GitHub release, possible only after 1.2.0 and a later version are published.

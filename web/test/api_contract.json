@@ -17,8 +17,11 @@
     "db.valid", "db.domains",
     "update.running", "update.trial", "update.state", "update.source", "update.bytes", "update.total", "update.keys",
     "update.result", "update.next_run", "update.alert.kind", "update.alert.list", "update.alert.since", "db.built_at",
+    "fw.state", "fw.available", "fw.prerelease", "fw.usb", "fw.bytes", "fw.total", "fw.result", "fw.event", "fw.event_version",
     "rules.allow", "rules.deny"
   ],
+  "GET /api/firmware": ["version", "supported", "auto_check", "allow_prerelease", "last_check", "notes",
+    "fw.state", "fw.available", "fw.prerelease", "fw.usb", "fw.bytes", "fw.total", "fw.result", "fw.event", "fw.event_version"],
   "GET /api/history": ["slot_s", "uptime", "total", "blocked"],
   "GET /api/top": ["domains[].name", "domains[].count", "blocked[].name", "blocked[].count",
                    "clients[].ip", "clients[].count", "clients[].blocked"],

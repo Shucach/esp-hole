@@ -48,7 +48,13 @@ EspHole is a DNS server for the home network that runs on an ESP32 microcontroll
 - Brownout detector, reset reason shown in the interface, crash dump in flash.
 - Wi-Fi: automatic reconnection with backoff, recovery AP after 5 min without a network, reboot after 1 h without a network.
 - Offline: keeps working with the last saved database; cache + serve-stale.
-- No telemetry. Outgoing connections go only to the upstream DNS servers, NTP and the blocklist URLs.
+- No telemetry. Outgoing connections go only to the upstream DNS servers, NTP, the blocklist URLs and, for firmware updates, GitHub.
+
+**Firmware updates over the air**
+- A new release shows up on every page of the web interface with its notes; one button installs it. Nothing is installed without that button. The device looks once a day (can be switched off in Settings → Firmware) and sends nothing about itself.
+- Pre-releases (test versions) are offered only if *Settings → Firmware → Offer pre-releases too* is switched on; it is off by default. Switching it off later does not go back to an older version: the device waits for the next full release that is newer.
+- Only releases signed with the key of the project are accepted (ECDSA P-256; the public keys are part of the firmware). The size and the SHA-256 of the image are checked as well, and an older version is never offered.
+- The new firmware is written next to the running one; blocking goes on meanwhile. After the restart it has to prove itself: Wi-Fi, DNS and the web server must work three times in a row within 5 minutes. If it crashes, hangs, loses power or does not work, the previous version starts again by itself, with the settings and the blocklist database untouched.
 
 ---
 
@@ -110,13 +116,24 @@ If the board does not enter download mode: hold BOOT, press and release RESET, r
 |---|---|---|---|
 | nvs | 0x9000 | 24 KB | settings, Wi-Fi, password hash, source metadata |
 | phy_init | 0xF000 | 4 KB | radio calibration |
-| factory | 0x10000 | 1.13 MB | firmware (~1.05 MB, 7 % free) |
-| rules | 0x130000 | 64 KB | NVS with the allow/deny rules |
-| coredump | 0x140000 | 64 KB | dump after a crash |
-| bl_a | 0x150000 | 1.34 MB | blocklist database slot A |
-| bl_b | 0x2A8000 | 1.34 MB | blocklist database slot B |
+| slot0 | 0x10000 | 1.25 MB | firmware (~1.07 MB, 14 % free) or blocklist database |
+| slot1 | 0x150000 | 1.25 MB | the same |
+| slot2 | 0x290000 | 1.25 MB | the same |
+| rules | 0x3D0000 | 64 KB | NVS with the allow/deny rules |
+| coredump | 0x3E0000 | 64 KB | dump after a crash |
+| otadata | 0x3F0000 | 8 KB | which slot is started |
 
-S3 (8 MB): factory 2 MB, slots of 2.9 MB each.
+S3 (8 MB): three slots of 2.56 MB each.
+
+The three slots take turns: one holds the running firmware, the other two the blocklist database (A/B). A firmware update is written into the inactive database slot; once the new firmware is confirmed, the slot of the old one becomes a database slot.
+
+### Upgrading from version 1.1.0 or older
+
+These versions have another flash layout and no update function, so 1.2.0 has to be flashed over USB **once** (`idf.py flash`, or the `…-4mb.bin` file of the release at offset 0). Later versions install from the web interface.
+
+- With `idf.py flash` Wi-Fi, password, settings and the selected lists stay. **The allow/deny rules are lost**: save them first with Settings → Export and import the file afterwards. The blocklist database is downloaded again after the start.
+- The complete `…-4mb.bin` image also overwrites the settings: the device starts with the first-time setup.
+- The space for the database on the C3 is 7 % smaller than in 1.1.0 (1280 instead of 1376 KB). A selection that filled more than ~90 % before may not fit any more; the device then says so on every page.
 
 ---
 
@@ -151,7 +168,7 @@ esphole> status
 
 ### Web interface
 
-`http://<IP>/` — see section 1. A session lives for 1 h without activity. After 5 failed logins, access is locked with an increasing delay (30 s … 15 min).
+`http://<IP>/` — see section 1. A session lives for 1 h without activity and 7 days at most. After 5 failed logins, the client is locked with an increasing delay (30 s … 15 min); other clients can still log in. If more than 8 addresses fail at the same time, new ones have to wait as well, but not those that have logged in since the last start.
 
 ### USB console
 
@@ -168,13 +185,15 @@ esphole> status
 | `allow add\|del <domain>`, `deny add\|del <domain>` | rules |
 | `flush` | clear the DNS cache |
 | `tasks` | tasks and stack headroom |
-| `reboot`, `factory_reset YES` | restart / reset |
+| `firmware [check\|install]` | firmware version, look for a new one, install it |
+| `firmware prerelease on\|off` | offer pre-releases as well |
+| `reboot [force]`, `factory_reset YES` | restart / reset (`force`: also while new firmware is being tested, which brings the old one back) |
 
 ### Recovery
 
 - Forgotten password: USB console → `passwd <new>`.
 - Cannot connect: hold BOOT for 3 s → setup AP `EspHole-XXXX`.
-- Full reset: BOOT for 10 s, or `factory_reset YES` in the console, or Settings → Factory reset. Erases Wi-Fi, password, settings, rules and databases.
+- Full reset: BOOT for 10 s, or `factory_reset YES` in the console, or Settings → Factory reset. Erases Wi-Fi, password, settings, rules and databases (while an update is running, the public blocklist database stays).
 - Flashing over USB is always possible (ROM bootloader).
 
 ### HTTP API
@@ -201,8 +220,9 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 | GET | `/api/check?domain=` | domain check |
 | POST | `/api/password` `{old,new}` | change the password |
 | GET | `/api/export`; POST `/api/import` | configuration backup (without passwords) |
+| GET | `/api/firmware`; POST `{action:check\|seen}`, `{action:"install",version}`, `{auto_check}`, `{allow_prerelease}` | firmware update: version, notes, progress, result, options |
 | GET | `/api/diag`; POST `/api/coredump/erase` | diagnostics |
-| POST | `/api/reboot`; `/api/factory-reset` `{confirm:"RESET"}` | |
+| POST | `/api/reboot`; `/api/factory-reset` `{confirm:"RESET"}` | 409 while new firmware is being tested (reboot) |
 
 ---
 
@@ -225,17 +245,17 @@ All requests except `/api/auth`, `/api/login` and (until a password is set) `/ap
 | Path | Contents |
 |---|---|
 | `components/eh_core/` | platform-independent core: `domain` (normalization, list parser), `bldb` (on-flash database format), `gravity` (A/B slots), `dns_msg` (DNS parser/generator), `dns_engine` (server, forwarder), `dns_cache`, `rules`, `qlog` (log and statistics), `plat_esp.c` (FreeRTOS adapter) |
-| `components/eh_app/` | application logic without hardware dependencies: `settings`, `settings_json`, `jw` (JSON writer), `netutil`, `auth` (sessions, login limiting), `upd_policy` (update schedule, limits, capacity check), `catalog` (built-in lists), `ui_logic` |
-| `main/` | ESP-IDF part: `config` (NVS), `wifi_mgr`, `time_sync` (SNTP), `storage` (flash partitions), `updater`, `web`, `console`, `monitor`, `app_main` |
+| `components/eh_app/` | application logic without hardware dependencies: `settings`, `settings_json`, `jw` (JSON writer), `netutil`, `auth` (sessions, login limiting), `upd_policy` (update schedule, limits, capacity check), `catalog` (built-in lists), `fw_policy` (which firmware may be installed), `ui_logic` |
+| `main/` | ESP-IDF part: `config` (NVS), `wifi_mgr`, `time_sync` (SNTP), `storage` (flash slots), `https` (downloads), `updater` (lists), `fw_update` (firmware), `web`, `console`, `monitor`, `app_main` |
 | `web/` | static UI (HTML/JS/CSS), gzipped and embedded into the firmware at build time |
 | `host/` | core tests on macOS/Linux (ASan/UBSan) and `eh_server`, the same core running as a DNS server on a PC |
-| `tools/` | test runner, static checks, on-device test script |
+| `tools/` | test runner, static checks, on-device test script, `release.py` (build, sign and upload a release) |
 
 **Blocklist database (bldb).** Domains are stored as "reversed" keys (`ads.example.com` → `com.example.ads`, a wildcard has a trailing dot), sorted and stored in blocks of 64 keys: each key only as the difference to the previous one, in a static prefix code (≈ 5–7 bytes per domain instead of ≈ 20). A lookup is a binary search over the block index plus linear decoding of one block, straight from memory-mapped flash, with **0 bytes of RAM** used for the database. Building: keys are collected in a RAM arena (up to 64 KB, sized to the free memory), sorted and written as sorted runs to the inactive slot; after the commit (the header with the CRC is written last) the database is already usable, and then a k-way merge into the other slot compacts it (StevenBlack: 630 KB of runs → 440 KB). Flash is written only when the lists have really changed.
 
-**Built-in lists and the capacity check.** The *Blocklists* page offers a catalog of well-known lists with a short description and the space each one takes (only those that fit into the slot of the board); a new device starts with StevenBlack, EasyPrivacy and HaGeZi Fake (~145 thousand domains, 77 % of a C3 slot, so there is room for the lists to grow), the rest is switched on as needed, up to 4 lists at a time on the C3 (8 on the S3), own URLs included. A selection that is known to be too big is refused at once. Any other new list is first downloaded and built into the inactive slot, and the selection is **stored only if that worked**; otherwise the settings, the database and the schedule stay as they were. If stored lists outgrow the slot later, the old database stays active, the next attempt is a day later, and a message on every page of the web interface (and in the console `status`) waits until the administrator switches a list off; it survives restarts and disappears only when an update works again. On a device without any database the list that did not fit is switched off, so that the others still work, and the message says which one.
+**Built-in lists and the capacity check.** The *Blocklists* page offers a catalog of well-known lists with a short description and the space each one takes (only those that fit into the slot of the board); a new device starts with StevenBlack, EasyPrivacy and HaGeZi Fake (~145 thousand domains, 83 % of a C3 slot, so there is room for the lists to grow), the rest is switched on as needed, up to 4 lists at a time on the C3 (8 on the S3), own URLs included. A selection that is known to be too big is refused at once. Any other new list is first downloaded and built into the inactive slot, and the selection is **stored only if that worked**; otherwise the settings, the database and the schedule stay as they were. If stored lists outgrow the slot later, the old database stays active, the next attempt is a day later, and a message on every page of the web interface (and in the console `status`) waits until the administrator switches a list off; it survives restarts and disappears only when an update works again. On a device without any database the list that did not fit is switched off, so that the others still work, and the message says which one.
 
-**Capacity (C3, 1.34 MB slot):** the limit is the runs phase (≈ 7–8 bytes/domain); depending on the list this gives ≈ 165–195 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). Measured with the real lists: StevenBlack unified (~92 thousand) takes 45 % of the slot, HaGeZi Light 49 %, HaGeZi Multi Normal (~180 thousand) 92 % as plain domains. The Adblock-style versions used by the catalog also block all subdomains and take more: Light 60 %, Multi does not fit; OISD big and HaGeZi Pro (more than 215 thousand) fit only on the S3 profile (2.9 MB slot). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
+**Capacity (C3, 1.25 MB slot):** the limit is the runs phase (≈ 7–8 bytes/domain); depending on the list this gives ≈ 155–180 thousand domains in total from all sources (longer names take more space, duplicates between lists count too). Measured with the real lists: StevenBlack unified (~92 thousand) takes 48 % of the slot, HaGeZi Light 53 % as plain domains and 65 % in the Adblock-style version used by the catalog, which also blocks all subdomains. HaGeZi Multi Normal (~180 thousand), OISD big and HaGeZi Pro (more than 215 thousand) fit only on the S3 profile (2.56 MB slot). If the lists do not fit, the update ends with the error "database capacity exceeded" and the previous database stays active.
 
 **Memory (C3):** ~125 KB of 321 KB DRAM is used statically; the DNS path runs without malloc in the hot loop (a static table of 48 pending queries, a ~32 KB cache, a 200-entry log). While the database is being rebuilt, TLS (~40 KB peak) and the arena (~25–30 KB) do not fit together with the cache, so the DNS cache is temporarily released while the lists are downloaded (~40 s) and queries go straight to the upstream; at least ~22 KB of heap stays free (measured, also with the user rules filled up). With many user rules the update falls back to the smallest arena (22 KB) and a smaller reserve; if even that does not fit, the update ends with "not enough RAM: N KB short" and the previous database stays active.
 
@@ -302,6 +322,33 @@ for i in $(seq 200); do dig @$IP +short +tries=1 +time=2 site$i.example.com & do
 
 ---
 
-## 9. License
+## 9. Releasing a new version
+
+For the maintainer; devices only accept files signed with one of the two keys in `main/fw_keys.h`.
+
+```bash
+# 1. set PROJECT_VER in CMakeLists.txt, commit, push (the release is tagged at this commit)
+# 2. NOTES.md: the first paragraph (up to 600 bytes) is shown on the devices
+tools/release.py build --notes NOTES.md    # builds, signs, checks: dist/v<version>/
+tools/release.py publish                   # uploads it as a DRAFT release (--prerelease ticks that box)
+# 3. look at the draft on GitHub and publish it
+```
+
+How it is published on GitHub decides who is offered the version, at the latest a day later:
+
+| On GitHub | Offered to |
+|---|---|
+| draft | nobody |
+| *Set as a pre-release* | devices with "Offer pre-releases too" |
+| *Set as the latest release* | all devices |
+
+To turn a tested pre-release into a release, edit it on GitHub, untick *pre-release* and set it as the latest. The files and the version number stay the same: testers have it already, everybody else is offered it now. A fix after a pre-release needs a new version number (1.3.0 → 1.3.1), because devices compare numbers only. Tags have to look like `v1.3.0`; others (`v1.3.0-beta`) are ignored.
+ A bad release is withdrawn by marking an older one (that has an `esphole-update.txt`) as the latest and turning the bad one back into a draft: devices that have not installed it stop offering it at their next check. Devices that have installed it need a newer version, older ones are never offered.
+
+The private keys are in `~/.config/esphole/`, never in the repository or in CI. The second one is a backup: keep it offline. Whoever has a key can sign firmware for every device; without both keys installed devices can only be updated over USB. A fork needs its own keys (`tools/release.py keygen` after removing `main/fw_keys.h`) and its own address (`idf.py menuconfig` → *EspHole board*).
+
+---
+
+## 10. License
 
 EspHole is released under the [MIT License](LICENSE). Blocklists are downloaded from their authors and have their own licenses.

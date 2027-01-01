@@ -21,6 +21,7 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "fw_update.h"
 #include "gravity.h"
 #include "monitor.h"
 #include "qlog.h"
@@ -106,6 +107,7 @@ void app_main(void)
         ESP_LOGE(TAG, "DNS cache allocation failed");
     }
     qlog_init(CONFIG_EH_QLOG_ENTRIES);
+    fw_update_boot(); /* first: decides which slots the database may write */
     storage_init();
 
     config_apply(s);
@@ -122,6 +124,7 @@ void app_main(void)
     web_start();
     console_start();
     updater_init();
+    fw_update_start();
     monitor_start();
     ESP_LOGI(TAG, "startup complete, heap free %u (min %u)", (unsigned)esp_get_free_heap_size(),
              (unsigned)esp_get_minimum_free_heap_size());

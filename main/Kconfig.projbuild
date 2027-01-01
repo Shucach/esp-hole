@@ -37,4 +37,21 @@ menu "EspHole board and setup"
         range 1000 100000
         default 4096
 
+    config EH_FW_RELEASES_URL
+        string "Where new firmware is published"
+        default "https://github.com/Shucach/esp-hole/releases"
+        help
+            GitHub releases page of the project.  The device reads
+            <url>/latest/download/esphole-update.txt (signed, see
+            tools/release.py and main/fw_keys.h) and downloads the image from
+            <url>/download/v<version>/<file>.  A fork needs its own URL and
+            its own keys.
+
+    config EH_FW_RELEASES_API
+        string "List of all releases (GitHub API)"
+        default "https://api.github.com/repos/Shucach/esp-hole/releases"
+        help
+            Only asked when pre-releases are switched on: the address above
+            knows the latest full release only.
+
 endmenu

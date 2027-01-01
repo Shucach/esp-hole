@@ -1,7 +1,7 @@
 /*
  * catalog.c - see catalog.h.  Sizes measured 2026-12-20 with the database
  * builder (Adblock-style lists cost more per domain: every entry is a wildcard).
- * The lists that are on by default take 77 % of a C3 slot and 3 of its 4 places:
+ * The lists that are on by default take 83 % of a C3 slot and 3 of its 4 places:
  * they grow over time, and the user can add one without giving up another.
  */
 #include "catalog.h"

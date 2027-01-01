@@ -8,6 +8,8 @@
  *   srcmeta                blob  per-source download metadata
  *   boots                  u32   boot counter
  *   dbtries                u32   database writes started but never finished
+ *   lalert                 blob  message for the admin about the lists
+ *   fwrec / fwauto         blob / u8  last firmware update, daily check on
  * NVS partition "rules", namespace "rules":
  *   allow / deny           newline separated rule text
  */
@@ -19,6 +21,7 @@
 #include "dns_engine.h"
 #include "eh_limits.h"
 #include "esp_err.h"
+#include "fw_policy.h" /* fw_rec_t */
 #include "upd_policy.h" /* upd_alert_t */
 #include "settings.h" /* eh_settings_t, cfg_source_t, cfg_srcmeta_t */
 
@@ -53,6 +56,16 @@ esp_err_t config_db_tries_set(uint32_t n);
 /* Message for the admin about the lists (NVS "lalert"); get: false = none stored. */
 bool config_alert_get(upd_alert_t *a);
 esp_err_t config_alert_set(const upd_alert_t *a);
+
+/* Last firmware installation (NVS "fwrec"), all zero if none. */
+void config_fw_rec_get(fw_rec_t *r);
+esp_err_t config_fw_rec_set(const fw_rec_t *r);
+/* Look for new firmware once a day (NVS "fwauto", default on). */
+bool config_fw_auto_get(void);
+esp_err_t config_fw_auto_set(bool on);
+/* Offer pre-releases as well (default off). */
+bool config_fw_pre_get(void);
+esp_err_t config_fw_pre_set(bool on);
 
 /* Erase settings, credentials, rules and blocklist database. */
 esp_err_t config_factory_reset(void);

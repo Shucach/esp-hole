@@ -18,7 +18,7 @@ Connection, flashing and how to read the serial port from a tool call: see espho
 | Updater log | `updater:` lines | arena size, per-source bytes/valid/invalid/time, result |
 | Automated check | `python3 tools/device_test.py $IP --password <pw> [--burst 100]` | DNS behaviour + every API endpoint vs `web/test/api_contract.json`; first thing to run after flashing or when something "seems broken" |
 
-Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `gravity`, `bldb`, `updater`, `web`, `monitor`, `console`.
+Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `gravity`, `bldb`, `updater`, `fw` (firmware update), `web`, `monitor`, `console`.
 
 ## Reset reasons → action
 
@@ -33,7 +33,7 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
 
 - **Boot loop with `assert failed: tcpip_send_msg_wait_sem ... (Invalid mbox)`**: a socket was created before `esp_netif_init()` (start-up order, esphole-dev invariant 9). Decode the backtrace: `$(ls ~/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-addr2line) -pfiaC -e build/esphole.elf <addresses from "Stack memory">` — the `0x42xxxxxx`/`0x40xxxxxx` words are return addresses; the first project frame names the caller. Happened on the first flash (2026-12-18).
 
-- **Wi-Fi does not connect / drops (SuperMini)**: antenna mismatch is typical. Try TX power 8.5 → 7–11 dBm in Settings; check `last_reason` in `/api/status` (e.g. 201 no AP found, 15/204 wrong password/handshake). Keep the board away from metal/USB hubs.
+- **Wi-Fi does not connect / drops (SuperMini)**: antenna mismatch is typical. Try another TX power in Settings, in both directions: too much distorts on boards with a bad antenna, too little is not heard by the router. Measured 2026-12-31 at RSSI -71: with 8.5 dBm no address for minutes (reasons 2, 4, 15; also "associated" without an address), with 15 dBm 3 of 3 starts got one after 4.2 s; check `last_reason` in `/api/status` (e.g. 201 no AP found, 15/204 wrong password/handshake). Keep the board away from metal/USB hubs.
 - **List update fails**:
   - `clock not synchronised` → NTP not reachable; TLS needs time.
   - `connect/TLS failed: ESP_ERR_...` → heap too low (check `heap.largest` > ~40 KB) or DNS resolution failing (the device resolves list hosts via its own upstreams).
@@ -44,6 +44,12 @@ Log tags: `esphole` (boot), `config`, `storage`, `time` (SNTP), `wifi`, `dns`, `
   - `list shrank ...` / `too many invalid lines` → protection triggered; check the source URL.
   The previous database always stays active on failure.
 - **`updater: N database writes in a row were interrupted by a reset or power loss`**: automatic writes are held back 15 min .. 4 h (NVS `dbtries`, cleared by the next write that ends cleanly; a manual update ignores the hold). Find out why the board resets during updates: reset reason in the banner, power supply (no QC/multi-port chargers that power-cycle their outputs), coredump.
+- **Firmware update** (console `firmware`, log tag `fw`):
+  - `the signature of the update information is wrong` → file not made by `tools/release.py`, or a proxy/captive portal answered instead of GitHub.
+  - `the latest release has no update information` → that release has no `esphole-update.txt` (1.1.0 and older).
+  - `USB only` / `supported: false` → old partition table on the board: full `idf.py flash` once.
+  - `last update rolled_back X` → look at the lines before the restart: `self-check: Wi-Fi 1, DNS 0, web 0` names what failed; `reset reason: panic` = it crashed (core dump). Weak Wi-Fi that needs more than 5 minutes to connect also leads to a rollback.
+  - A new build "has no effect" after `app-flash` → another slot is started, use the full `flash` (esphole-build).
 - **DNS not answering**: `status` → is DNS running, `pending` count, upstream `DOWN`? `local_only` + client outside private ranges → REFUSED. Rate limit (default 1000/60 s per client) → REFUSED in log.
 - **Rule refused with `no space: all allow and deny rules together …`**: limit `EH_RULES_TEXT_KB` (C3 12 KB); delete rules or use wildcards. `rules not saved (…), back to the stored ones` in the log = NVS write failed, the change was undone.
 - **Some ads not blocked**: client uses DoH/DoT/VPN or a secondary public DNS from DHCP; `check <domain>` shows the decision and reason; CNAME inspection may be disabled.

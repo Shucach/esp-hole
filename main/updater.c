@@ -6,18 +6,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "dns_cache.h"
 #include "domain.h"
-#include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "fw_update.h"
 #include "gravity.h"
+#include "https.h"
 #include "mbedtls/sha256.h"
 #include "plat.h"
 #include "rules.h"
@@ -32,8 +32,7 @@
 static const char *TAG = "updater";
 
 #define SOURCE_DEADLINE_MS (300 * 1000)
-#define HTTP_TIMEOUT_MS 20000
-#define MAX_REDIRECTS 3
+#define CHECK_DEADLINE_MS (60 * 1000)
 #define RX_BUF 2048
 
 static SemaphoreHandle_t s_lock;
@@ -41,6 +40,7 @@ static updater_status_t s_st;
 static cfg_srcmeta_t s_meta[EH_MAX_SOURCES];
 static int64_t s_next_try;
 static cfg_source_t *s_trial;         /* lists to try, owned by the updater task */
+static bool s_claimed;               /* firmware update: no list update now */
 static bool s_job;                   /* database write in progress (updater task) */
 static volatile bool s_compact_due;  /* interrupted build waits for compaction */
 static volatile uint32_t s_hold_until; /* uptime (s): no automatic database write before */
@@ -121,24 +121,6 @@ static uint32_t hold_left_s(void)
 /* ---- HTTP ------------------------------------------------------------- */
 
 typedef struct {
-    char etag[80];
-    char lm[40];
-} hdr_ctx_t;
-
-static esp_err_t http_evt(esp_http_client_event_t *e)
-{
-    hdr_ctx_t *h = e->user_data;
-    if (e->event_id == HTTP_EVENT_ON_HEADER && h && e->header_key && e->header_value) {
-        if (strcasecmp(e->header_key, "ETag") == 0) {
-            strlcpy(h->etag, e->header_value, sizeof(h->etag));
-        } else if (strcasecmp(e->header_key, "Last-Modified") == 0) {
-            strlcpy(h->lm, e->header_value, sizeof(h->lm));
-        }
-    }
-    return ESP_OK;
-}
-
-typedef struct {
     bldb_builder_t *b;
     int err;
 } emit_ctx_t;
@@ -153,86 +135,20 @@ static int emit_key(void *ctx, const char *key, size_t len)
     return r;
 }
 
-/*
- * Open `url`, follow up to MAX_REDIRECTS https redirects.
- * Returns the client with headers fetched (status in *status), or NULL.
- */
-static esp_http_client_handle_t http_open(const char *url, const cfg_srcmeta_t *m, bool conditional, hdr_ctx_t *hdr,
-                                          int *status, int64_t *clen, char *err, size_t errlen)
-{
-    esp_http_client_config_t hc = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = HTTP_TIMEOUT_MS,
-        .buffer_size = RX_BUF,
-        .buffer_size_tx = 1024,
-        .event_handler = http_evt,
-        .user_data = hdr,
-        .user_agent = "EspHole/1.0",
-        .disable_auto_redirect = true,
-        .keep_alive_enable = false,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&hc);
-    if (!c) {
-        snprintf(err, errlen, "HTTP client init failed (memory?)");
-        return NULL;
-    }
-    if (conditional && m->etag[0]) {
-        esp_http_client_set_header(c, "If-None-Match", m->etag);
-    }
-    if (conditional && m->last_modified[0]) {
-        esp_http_client_set_header(c, "If-Modified-Since", m->last_modified);
-    }
-    esp_http_client_set_header(c, "Accept-Encoding", "identity");
-    for (int redir = 0;; redir++) {
-        esp_err_t r = esp_http_client_open(c, 0);
-        if (r != ESP_OK) {
-            snprintf(err, errlen, "connect/TLS failed: %s", esp_err_to_name(r));
-            esp_http_client_cleanup(c);
-            return NULL;
-        }
-        *clen = esp_http_client_fetch_headers(c);
-        *status = esp_http_client_get_status_code(c);
-        if (!upd_is_redirect(*status)) {
-            return c;
-        }
-        if (redir >= MAX_REDIRECTS) {
-            snprintf(err, errlen, "too many redirects");
-            break;
-        }
-        if (esp_http_client_set_redirection(c) != ESP_OK) {
-            snprintf(err, errlen, "bad redirect");
-            break;
-        }
-        char newurl[200];
-        if (esp_http_client_get_url(c, newurl, sizeof(newurl)) != ESP_OK || !upd_url_ok(newurl)) {
-            snprintf(err, errlen, "redirect to non-https URL refused");
-            break;
-        }
-        ESP_LOGI(TAG, "redirect -> %s", newurl);
-        esp_http_client_close(c);
-    }
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
-    return NULL;
-}
-
 /* Conditional request: 1 = changed, 0 = not modified, -1 = error. */
 static int source_changed(const cfg_source_t *src, cfg_srcmeta_t *m, char *err, size_t errlen)
 {
-    hdr_ctx_t hdr = {0};
-    int status = 0;
-    int64_t clen = 0;
-    esp_http_client_handle_t c = http_open(src->url, m, true, &hdr, &status, &clen, err, errlen);
+    https_resp_t hr;
+    esp_http_client_handle_t c = https_open(src->url, m->etag, m->last_modified, HTTPS_TX_BUF, CHECK_DEADLINE_MS, &hr,
+                                            err, errlen);
     if (!c) {
         return -1;
     }
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
-    m->http_status = status;
-    int r = upd_changed(status, hdr.etag, hdr.lm, m);
+    https_close(c);
+    m->http_status = hr.status;
+    int r = upd_changed(hr.status, hr.etag, hr.last_modified, m);
     if (r < 0) {
-        snprintf(err, errlen, "HTTP %d", status);
+        snprintf(err, errlen, "HTTP %d", hr.status);
     }
     return r;
 }
@@ -268,16 +184,14 @@ static bool attach_arena(bldb_builder_t *b, char *err, size_t errlen)
 static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, bldb_builder_t *b, char *err,
                            size_t errlen)
 {
-    hdr_ctx_t hdr = {0};
-    int status = 0;
-    int64_t clen = 0;
+    https_resp_t hr;
     int64_t t0 = plat_ms();
     set_state(UPD_DOWNLOADING, idx);
-    esp_http_client_handle_t c = http_open(src->url, m, false, &hdr, &status, &clen, err, errlen);
+    esp_http_client_handle_t c = https_open(src->url, NULL, NULL, HTTPS_TX_BUF, SOURCE_DEADLINE_MS, &hr, err, errlen);
     if (!c) {
         return BLDB_ERR_ABORT;
     }
-    m->http_status = status;
+    m->http_status = hr.status;
     int rc = BLDB_ERR_ABORT;
     char *buf = malloc(RX_BUF);
     list_parser_t *p = malloc(sizeof(list_parser_t));
@@ -287,16 +201,16 @@ static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, b
         snprintf(err, errlen, "out of memory");
         goto out;
     }
-    if (status != 200) {
-        snprintf(err, errlen, "HTTP %d", status);
+    if (hr.status != 200) {
+        snprintf(err, errlen, "HTTP %d", hr.status);
         goto out;
     }
-    if (clen > (int64_t)UPD_MAX_LIST_BYTES) {
-        snprintf(err, errlen, "list too large (%lld bytes)", (long long)clen);
+    if (hr.length > (int64_t)UPD_MAX_LIST_BYTES) {
+        snprintf(err, errlen, "list too large (%lld bytes)", (long long)hr.length);
         goto out;
     }
     st_lock();
-    s_st.total = clen > 0 ? (int32_t)clen : -1;
+    s_st.total = hr.length > 0 ? (int32_t)hr.length : -1;
     st_unlock();
     /* Only now: the handshake peak is over, so the arena and the handshake
      * never need RAM at the same time. */
@@ -309,6 +223,10 @@ static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, b
     uint32_t total = 0;
     for (;;) {
         int n = esp_http_client_read(c, buf, RX_BUF);
+        if (plat_ms() - t0 >= SOURCE_DEADLINE_MS) { /* first: https.c has cut the connection, this is no regular end */
+            snprintf(err, errlen, "download took too long");
+            goto out;
+        }
         if (n < 0) {
             snprintf(err, errlen, "read error (%d)", n);
             goto out;
@@ -323,10 +241,6 @@ static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, b
         total += (uint32_t)n;
         if (total > UPD_MAX_LIST_BYTES) {
             snprintf(err, errlen, "list too large");
-            goto out;
-        }
-        if (plat_ms() - t0 > SOURCE_DEADLINE_MS) {
-            snprintf(err, errlen, "download took too long");
             goto out;
         }
         mbedtls_sha256_update(sha, (const unsigned char *)buf, (size_t)n);
@@ -354,8 +268,8 @@ static int download_source(int idx, const cfg_source_t *src, cfg_srcmeta_t *m, b
     m->valid = ls->valid;
     m->invalid = ls->invalid;
     m->bytes = total;
-    strlcpy(m->etag, hdr.etag, sizeof(m->etag));
-    strlcpy(m->last_modified, hdr.lm, sizeof(m->last_modified));
+    strlcpy(m->etag, hr.etag, sizeof(m->etag));
+    strlcpy(m->last_modified, hr.last_modified, sizeof(m->last_modified));
     for (int i = 0; i < 32; i++) {
         snprintf(m->sha256 + i * 2, 3, "%02x", digest[i]);
     }
@@ -371,8 +285,7 @@ out:
     free(sha);
     free(p);
     free(buf);
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    https_close(c);
     return rc;
 }
 
@@ -681,7 +594,7 @@ static void update_task(void *arg)
 static bool start_task(int mode, cfg_source_t *trial)
 {
     st_lock();
-    if (s_st.running) {
+    if (s_st.running || s_claimed) {
         st_unlock();
         free(trial);
         return false;
@@ -701,6 +614,22 @@ static bool start_task(int mode, cfg_source_t *trial)
         return false;
     }
     return true;
+}
+
+bool updater_claim(void)
+{
+    st_lock();
+    bool ok = !s_st.running && !s_claimed;
+    s_claimed |= ok;
+    st_unlock();
+    return ok;
+}
+
+void updater_release(void)
+{
+    st_lock();
+    s_claimed = false;
+    st_unlock();
 }
 
 bool updater_trigger(bool force)
@@ -727,7 +656,7 @@ static int64_t last_good_check(void)
 
 void updater_tick(void)
 {
-    if (!s_st.running && !cache_resume()) {
+    if (!s_st.running && !s_claimed && !cache_resume()) {
         ESP_LOGW(TAG, "DNS cache still off: no memory");
     }
     uint32_t hold = hold_left_s();
@@ -747,6 +676,9 @@ void updater_tick(void)
     uint16_t interval_h = s->update_interval_h;
     int hour = settings_update_hour(s);
     bool match = db_matches_sources(s);
+    if (match && !upd_any_source(s)) {
+        enabled = false;
+    }
     free(s);
     int64_t now = plat_epoch();
     int64_t due = upd_next_due(match, match ? last_good_check() : 0, interval_h, hour, s_next_try, now);
@@ -794,6 +726,7 @@ void updater_alert_seen(void)
 void updater_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
+    s_claimed = fw_update_pending(); /* released when the new firmware is confirmed */
     s_st.source = -1;
     s_st.total = -1;
     config_srcmeta_load(s_meta);

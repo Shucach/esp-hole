@@ -2,6 +2,7 @@
  * console.c - serial console (USB Serial/JTAG) for provisioning and recovery
  * without Wi-Fi: idf.py monitor, then type "help".
  */
+#include "auth.h"
 #include "console.h"
 
 #include <arpa/inet.h>
@@ -14,12 +15,14 @@
 #include "config.h"
 #include "dns_cache.h"
 #include "dns_engine.h"
+#include "esp_app_desc.h"
 #include "esp_console.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "fw_update.h"
 #include "gravity.h"
 #include "plat.h"
 #include "qlog.h"
@@ -114,6 +117,10 @@ static int cmd_passwd(int argc, char **argv)
         return 1;
     }
     esp_err_t r = config_admin_set(argv[1]);
+    if (r == ESP_OK) { /* everybody has to log in again, and may */
+        auth_session_drop_all();
+        auth_login_reset();
+    }
     printf("%s\n", r == ESP_OK ? "admin password set" : "failed (8-64 chars)");
     return r == ESP_OK ? 0 : 1;
 }
@@ -224,8 +231,42 @@ static int cmd_rule(int argc, char **argv)
     return r < 0;
 }
 
+static int cmd_firmware(int argc, char **argv)
+{
+    fw_status_t st;
+    fw_update_get_status(&st);
+    char err[96];
+    const char *op = argc > 1 ? argv[1] : "";
+    if (strcmp(op, "check") == 0) {
+        printf("%s\n", fw_update_check(err, sizeof(err)) ? "checking (see log)" : err);
+        return 0;
+    }
+    if (strcmp(op, "install") == 0) {
+        printf("%s\n", fw_update_install(st.available, err, sizeof(err)) ? "installing (see log)" : err);
+        return 0;
+    }
+    if (strcmp(op, "prerelease") == 0 && argc > 2 && (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0)) {
+        printf("%s\n", fw_update_set_pre(argv[2][1] == 'n', err, sizeof(err)) ? "saved, look for updates with: firmware check" : err);
+        return 0;
+    }
+    static const char *const names[] = {"idle", "checking", "downloading", "restarting", "on trial"};
+    printf("running     %s, %s\n", esp_app_get_description()->version, names[st.state]);
+    printf("available   %s%s%s\n", st.available[0] ? st.available : "-", st.available_pre ? " (pre-release)" : "",
+           st.needs_usb ? " (USB only)" : "");
+    printf("prereleases %s\n", st.allow_pre ? "on" : "off");
+    printf("last check  %s\n", st.result[0] ? st.result : "-");
+    printf("last update %s %s\n", fw_rec_name(st.rec.state), st.rec.version);
+    printf("usage: firmware [check|install|prerelease on|off]\n");
+    return 0;
+}
+
 static int cmd_reboot(int argc, char **argv)
 {
+    if (fw_update_pending() && (argc < 2 || strcmp(argv[1], "force"))) {
+        printf("new firmware is being tested, a restart now brings the old one back. Wait a minute, "
+               "or type: reboot force\n");
+        return 1;
+    }
     printf("rebooting...\n");
     vTaskDelay(pdMS_TO_TICKS(200));
     esp_restart();
@@ -294,6 +335,7 @@ void console_start(void)
         {.command = "wifi", .help = "wifi <ssid> [password] - set Wi-Fi credentials", .func = cmd_wifi},
         {.command = "passwd", .help = "passwd <password> - set the web admin password", .func = cmd_passwd},
         {.command = "update", .help = "update [force] - download blocklists now", .func = cmd_update},
+        {.command = "firmware", .help = "firmware [check|install|prerelease on|off] - update the firmware", .func = cmd_firmware},
         {.command = "block", .help = "block on|off|pause <s>", .func = cmd_block},
         {.command = "check", .help = "check <domain> - would it be blocked?", .func = cmd_check},
         {.command = "log", .help = "log [n] - last DNS queries", .func = cmd_log},

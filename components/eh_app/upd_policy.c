@@ -243,9 +243,19 @@ const char *upd_alert_name(uint8_t kind)
     return kind == UPD_ALERT_FULL ? "full" : kind == UPD_ALERT_DROPPED ? "dropped" : "none";
 }
 
+bool upd_any_source(const eh_settings_t *s)
+{
+    for (int i = 0; i < EH_MAX_SOURCES; i++) {
+        if (s->sources[i].enabled) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid)
 {
-    if (!db_valid) {
+    if (!db_valid && upd_any_source(s)) { /* without lists there is no database */
         return false;
     }
     for (int i = 0; i < EH_MAX_SOURCES; i++) {

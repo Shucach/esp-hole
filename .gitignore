@@ -41,3 +41,9 @@ __pycache__/
 
 # Local planning document (not published)
 *.docx
+
+# Release files (tools/release.py)
+/dist/
+
+# Signing keys never belong here
+*.pem

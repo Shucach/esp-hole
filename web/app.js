@@ -59,6 +59,7 @@
     }
     if (!r.ok || j.ok === false) throw new Error(j.error || ('HTTP ' + r.status));
     if (j.update && j.db) showAlert(j.update.alert, j.db);
+    if (j.fw) showFw(j.fw);
     return j;
   }
 
@@ -113,11 +114,93 @@
         full ? null : el('button', { class: 'secondary', text: 'OK', onclick: async () => { if (await act(() => api('/api/lists', { seen: true }))) route(); } })));
   }
 
+  /* ---- firmware update ---- */
+  let fw = null, fwNotes = '', fwNotesFor = '', fwTimer = null, fwHide = '';
+  const fwBusy = () => !!fw && fw.state !== 'idle';
+  /* f: "fw" of /api/status or /api/firmware */
+  function showFw(f) {
+    fw = f;
+    if (f.available && f.available !== fwNotesFor) { fwNotesFor = f.available; loadFw(); } /* the notes are not in the status */
+    const box = $('#fw-alert'), pct = f.total ? Math.floor(100 * f.bytes / f.total) : 0;
+    const act1 = (text, fn, cls) => el('button', { class: cls || '', text, onclick: fn });
+    const seen = act1('OK', async () => { if (await act(() => api('/api/firmware', { action: 'seen' }))) { fw.event = 'none'; showFw(fw); } }, 'secondary');
+    let what = null, btn = [];
+    if (f.state === 'downloading') what = ['Updating the firmware: ' + pct + '%. ', 'Blocking goes on. Do not switch the device off.'];
+    else if (f.state === 'restarting') what = ['The device restarts with the new firmware. ', 'This page reloads by itself.'];
+    else if (f.state === 'testing') what = ['The new firmware is being tested. ', 'If something does not work, the device goes back to the previous version by itself. Settings cannot be changed for about a minute.'];
+    else if (f.event === 'rolled_back') {
+      what = ['The update to version ' + f.event_version + ' did not work here. ', 'The previous version is back, nothing was lost.']; btn = [seen];
+    } else if (f.event === 'updated') { what = ['The firmware was updated to version ' + f.event_version + '. ', '']; btn = [seen]; }
+    else if (f.available && f.available !== fwHide) {
+      what = [(f.prerelease ? 'Pre-release ' : 'Version ') + f.available + ' is available. ', f.usb ? 'It has to be installed over USB once, see the release notes on GitHub.' : fwNotes];
+      btn = [f.usb ? null : act1('Update', fwInstall), el('a', { class: 'button secondary', href: '#settings', text: 'Details' }),
+        act1('Later', () => { fwHide = f.available; showFw(fw); }, 'secondary')];
+    }
+    const key = JSON.stringify([what, btn.length]);
+    box.classList.toggle('hidden', !what || !authInfo.auth);
+    if (what && box.dataset.key !== key) box.replaceChildren(el('span', null, el('b', { text: what[0] }), what[1]), el('div', null, ...btn));
+    box.dataset.key = what ? key : '';
+
+    $('#fw-prog').classList.toggle('hidden', f.state !== 'downloading');
+    $('#fw-prog').firstElementChild.style.width = pct + '%';
+    $('#fw-state').textContent = f.state === 'downloading' ? kb(f.bytes) + ' of ' + kb(f.total) : fwBusy() ? f.state + '...' : f.result;
+    $('#b-fw-check').disabled = $('#b-fw-install').disabled = fwBusy();
+    $('#b-fw-install').classList.toggle('hidden', !f.available || f.usb);
+    $('#b-fw-install').textContent = 'Update to ' + f.available + (f.prerelease ? ' (pre-release)' : '');
+    $('#fw-notes').textContent = f.available ? fwNotes : '';
+    $('#fw-notes').classList.toggle('hidden', !f.available || !fwNotes);
+    if (fwBusy() && !fwTimer) fwTimer = setInterval(fwPoll, 2000);
+    if (!fwBusy() && fwTimer) { clearInterval(fwTimer); fwTimer = null; }
+  }
+  async function loadFw() {
+    let j;
+    try { j = await api('/api/firmware'); } catch (e) { return; }
+    fwNotes = j.notes;
+    kv($('#t-fw'), [
+      ['Installed', j.version],
+      ['Last check', j.last_check ? when(j.last_check, Date.now() / 1000) : 'not since the last start'],
+      j.supported ? null : ['Updates', 'install the current version over USB once, with the partition table'],
+    ]);
+    $('#fw-auto').checked = j.auto_check;
+    $('#fw-pre').checked = j.allow_prerelease;
+    showFw(j.fw);
+  }
+  /* while something is going on: also across the restart, which ends the session */
+  async function fwPoll() {
+    if (fw.state !== 'restarting') {
+      if (!token) return;
+      const before = fw.state;
+      try { await api('/api/firmware').then(j => { if (before === 'checking' && !fwBusy()) toast(j.fw.result); }); } catch (e) { /* restarting already? */ }
+      if (before === 'downloading' && fw.state === 'idle') toast(fw.result, true);
+      if (before !== 'idle' && !fwBusy()) loadFw();
+      return;
+    }
+    let a;
+    try { a = await api('/api/auth', undefined, { noRedirect: true }); } catch (e) { return; }
+    if (a.auth) return; /* the old firmware still answers */
+    location.reload(); /* the page belongs to the firmware */
+  }
+  async function fwInstall() {
+    if (!confirm('Install ' + (fw.prerelease ? 'the pre-release ' : 'version ') + fw.available + ' now? It takes a minute or two; at the end the device restarts and DNS is unavailable for ~10 s.')) return;
+    if (await act(() => api('/api/firmware', { action: 'install', version: fw.available }))) loadFw();
+  }
+  $('#b-fw-install').addEventListener('click', fwInstall);
+  $('#b-fw-check').addEventListener('click', async () => { fwHide = ''; if (await act(() => api('/api/firmware', { action: 'check' }))) loadFw(); });
+  $('#fw-auto').addEventListener('change', async e => { if (!await act(() => api('/api/firmware', { auto_check: e.target.checked }))) loadFw(); });
+  $('#fw-pre').addEventListener('change', async e => {
+    if (await act(() => api('/api/firmware', { allow_prerelease: e.target.checked }))) {
+      fwHide = '';
+      try { await api('/api/firmware', { action: 'check' }); } catch (err) { /* offline: the daily check finds it */ }
+    }
+    loadFw();
+  });
+
   /* ---- routing ---- */
   async function route() {
     clearInterval(timer); timer = null;
     let a;
     try { a = await api('/api/auth', undefined, { noRedirect: true }); } catch (e) { toast(e.message, true); return; }
+    if (authInfo.version && a.version !== authInfo.version) return location.reload(); /* the firmware was updated, this page is old */
     authInfo = a;
     $('#foot').textContent = 'EspHole ' + (a.version || '');
     let want = (location.hash || '#dash').slice(1);
@@ -135,6 +218,7 @@
     $('#nav').classList.toggle('hidden', !authInfo.auth);
     $('#logout').classList.toggle('hidden', !authInfo.auth);
     $('#alert').classList.toggle('hidden', !alertOn || !authInfo.auth);
+    if (!authInfo.auth) $('#fw-alert').classList.add('hidden');
     if (p === 'log' || p === 'rules') api('/api/status').catch(() => {}); /* the other pages ask for it anyway */
     if (p === 'login') $('#f-login').elements.password.focus();
     $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.page === p));
@@ -548,6 +632,7 @@
     }
     settingsState();
     $('#wifi-cur').textContent = st.wifi.connected ? 'Connected to ' + st.wifi.ssid + ' (' + st.wifi.rssi + ' dBm), MAC ' + st.wifi.mac : 'Not connected';
+    loadFw();
     loadDiag();
   }
   $('#f-settings').addEventListener('submit', async e => {

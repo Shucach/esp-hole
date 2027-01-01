@@ -50,6 +50,14 @@ void gravity_build_abort(bldb_builder_t *b);
 /* If the active database is still in RUNS form, merge it (boot recovery). */
 int gravity_compact_if_needed(void);
 
+/*
+ * Lend the inactive slot to something else (a firmware image): no build or
+ * compaction runs until it is returned, lookups go on in the active one.
+ * Returns the slot index; what the slot held before may be overwritten.
+ */
+int gravity_slot_borrow(void);
+void gravity_slot_return(void);
+
 /* Erase both slots (factory reset of the blocklist). */
 int gravity_erase_all(void);
 

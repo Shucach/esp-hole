@@ -81,9 +81,20 @@ bool net_client_is_lan4(uint32_t ip, uint32_t ap_ip)
     return dns_engine_is_local(ip) || (ap_ip && ((ip ^ ap_ip) & htonl(0xFFFFFF00u)) == 0);
 }
 
+static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+
+uint32_t net_client_key6(const uint8_t a[16])
+{
+    uint32_t ip;
+    if (memcmp(a, mapped, 12) == 0) {
+        memcpy(&ip, a + 12, 4);
+        return ip;
+    }
+    return plat_crc32(0, a, 8);
+}
+
 bool net_client_is_lan6(const uint8_t a[16], uint32_t ap_ip)
 {
-    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
     if (memcmp(a, mapped, 12) == 0) {
         uint32_t ip;
         memcpy(&ip, a + 12, 4);

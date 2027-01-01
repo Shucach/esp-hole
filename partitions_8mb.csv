@@ -1,9 +1,11 @@
 # EspHole partition table for 8 MB flash (ESP32-S3 modules with >= 8 MB)
+# Three equal slots for firmware and database, see partitions_4mb.csv.
 # Name,    Type, SubType,  Offset,   Size
 nvs,       data, nvs,      0x9000,   0x6000
 phy_init,  data, phy,      0xf000,   0x1000
-factory,   app,  factory,  0x10000,  0x200000
-rules,     data, nvs,      0x210000, 0x10000
-coredump,  data, coredump, 0x220000, 0x10000
-bl_a,      data, 0x40,     0x230000, 0x2E8000
-bl_b,      data, 0x40,     0x518000, 0x2E8000
+slot0,     app,  ota_0,    0x10000,  0x290000
+slot1,     app,  ota_1,    0x2A0000, 0x290000
+slot2,     app,  ota_2,    0x530000, 0x290000
+rules,     data, nvs,      0x7C0000, 0x10000
+coredump,  data, coredump, 0x7D0000, 0x10000
+otadata,   data, ota,      0x7E0000, 0x2000

@@ -37,13 +37,14 @@ After ANY firmware change build **both** profiles (C3 is the one that runs out o
 
 ## Budgets to check after every build
 
-- C3 app partition `factory` = 0x120000 (1.125 MB). Last known: 0x10C300 used, **7 % free** (S3: 0xFF9B0 of 0x200000, 50 % free). Already trimmed in `sdkconfig.defaults` (enterprise Wi-Fi, TLS server, unused curves, assert texts: 84 KB). Below ~5 % free the next steps are, measured 2026-12-20 as 116 KB together: cert bundle → common subset (some list hosts may fail), `LWIP_IPV6=n`, nano printf (`%lld` in `jw.c`/`updater.c` breaks, rewrite first). Or rebalance `partitions_4mb.csv` (blocklist slots 0x158000 each).
+- C3 slot = 0x140000 (1.25 MB). Last known (1.2.0): 0x110E60 used, **15 % free** (S3: 0x103CE0 of 0x290000, 60 % free). The slot size can never grow on devices in the field (see Partition tables): an image above 0x140000 cannot be installed over the air. Already trimmed in `sdkconfig.defaults` (enterprise Wi-Fi, TLS server, unused curves, assert texts: 84 KB). Below ~5 % free the next steps are, measured 2026-12-20 as 116 KB together: cert bundle → common subset (some list hosts may fail), `LWIP_IPV6=n`, nano printf (`%lld` in `jw.c`/`updater.c` breaks, rewrite first). The slots cannot be rebalanced, firmware and database share them.
 - DRAM: `idf.py size` → DRAM used (last known ~125 KB of 321 KB on C3). The runtime needs ~60 KB for Wi-Fi/lwIP plus ~40–70 KB for TLS during list updates plus up to 64 KB sort arena.
 - `idf.py size-components` shows which archive grew.
 
 ## Partition tables
 
-- `partitions_4mb.csv` (C3) / `partitions_8mb.csv` (S3). Blocklist slots use custom data subtype 0x40, labels `bl_a`/`bl_b`; settings in `nvs`, rules in separate NVS partition `rules`; `coredump` partition.
+- `partitions_4mb.csv` (C3) / `partitions_8mb.csv` (S3). Three equal slots `slot0..2` (`ota_0..2`): one holds the running firmware, the other two the blocklist database; `otadata` says which one starts. Settings in `nvs`, rules in separate NVS partition `rules`; `coredump` partition. `tools/check_init_order.py` checks the shape.
+- **A released partition table is final**: it is only written over USB. If it has to change, bump `FW_LAYOUT` in `fw_policy.h`: devices then show the release as "USB only".
 - Changing offsets/sizes invalidates data on flashed devices: bldb CRC rejects garbage (safe), NVS may need erase — mention this to the user and use `idf.py erase-flash` only with their consent.
 
 ## Web assets
@@ -58,10 +59,11 @@ After ANY firmware change build **both** profiles (C3 is the one that runs out o
 
 ```bash
 ls /dev/cu.usbmodem*                       # find the port
-idf.py -p /dev/cu.usbmodemXXXX flash       # bootloader + partition table + app
+idf.py -p /dev/cu.usbmodemXXXX flash       # bootloader + partition table + otadata + app
 idf.py -p /dev/cu.usbmodemXXXX monitor     # interactive; Ctrl+] to quit (not usable from a tool call)
 ```
 
+- **Do not use `app-flash` on a board that was updated over the air**: it writes slot0 only, while slot1/slot2 may be the one that starts (the new build seems to have no effect, and slot0 may hold the database). The full `flash` resets `otadata` to slot0. Settings, Wi-Fi and rules survive it; a database in slot0 is lost and is rebuilt from the other slot or downloaded.
 - From a tool call, monitor is interactive and will hang: read logs instead with a time-boxed reader, e.g.
   `python -m serial.tools.miniterm` is also interactive — prefer
   `timeout 20 python -c "import serial,sys;s=serial.Serial('/dev/cu.usbmodemXXXX',115200,timeout=1);[sys.stdout.write(s.readline().decode(errors='replace')) for _ in range(400)]"` (run with the IDF python env).
@@ -70,10 +72,17 @@ idf.py -p /dev/cu.usbmodemXXXX monitor     # interactive; Ctrl+] to quit (not us
 - Board not entering download mode: hold BOOT, tap RESET, release BOOT.
 - Board not visible at all (no `/dev/cu.usbmodem*`, nothing under `ioreg -p IOUSB`): charge-only cable, USB-C↔C cable on SuperMini clones without CC resistors, or macOS "Allow accessory to connect" prompt pending. Ask the user to fix the cable/permission; it is not a firmware problem.
 - **Only one program may hold the port.** A logger still running (background task) makes esptool fail with "device reports readiness to read but returned no data … multiple access on port". Stop own loggers before `flash`.
-- Reading the boot log from a tool call: open the port with `dtr=False, rts=False` set **before** `open()` and do not toggle them — toggling DTR/RTS on the C3 USB Serial/JTAG easily lands in ROM download mode (`boot:0x7 … waiting for download`). Reliable way to see the boot from the start: `idf.py -p PORT app-flash` (esptool hard-resets at the end) immediately followed by a reader that waits for `/dev/cu.usbmodem*` to reappear and reopens it on disconnect; or ask the user to replug the board while the reader runs. Scripts used: open with `s=serial.Serial(); s.port=...; s.dtr=False; s.rts=False; s.open()`, read with timeout 0.2, reopen on `SerialException`.
+- Reading the boot log from a tool call: open the port with `dtr=False, rts=False` set **before** `open()` and do not toggle them — toggling DTR/RTS on the C3 USB Serial/JTAG easily lands in ROM download mode (`boot:0x7 … waiting for download`). Reliable way to see the boot from the start: `idf.py -p PORT flash` (esptool hard-resets at the end) immediately followed by a reader that waits for `/dev/cu.usbmodem*` to reappear and reopens it on disconnect; or ask the user to replug the board while the reader runs. Scripts used: open with `s=serial.Serial(); s.port=...; s.dtr=False; s.rts=False; s.open()`, read with timeout 0.2, reopen on `SerialException`.
 - Stuck in `boot:0x5 (DOWNLOAD)` after flashing although BOOT is released (the strap stays latched when the board was put into download mode by hand): `python -m esptool --chip esp32c3 --port PORT --before no_reset --after watchdog_reset --no-stub read_mac` starts the firmware; replugging should too.
 - Console commands: write `cmd\r\n`, sleep ~1 s, read (the REPL prints "terminal does not support escape sequences" — harmless). `status`, `tasks`, `help`, `wifi <ssid> [pw]`, `passwd <pw>`.
 - First flash of this board (C3 SuperMini, rev 0.4, 4 MB XMC): ~9 s for the 1.15 MB app at ~1 Mbit/s.
+
+## Release (over-the-air updates)
+
+`tools/release.py build --notes FILE` → `dist/v<version>/` (app image, full image, signed `esphole-update.txt`, SHA256SUMS), `verify`, `publish` (creates a DRAFT with `gh`). README section 9. Only with the user's explicit OK: publishing the draft as the latest offers it to every device.
+
+- Private keys: `~/.config/esphole/fw_signing_key.pem` (+ `_backup`, to be kept offline). Never print, copy, commit or upload them. `keygen` refuses to run again; new keys lock out all installed devices.
+- `build` refuses a dirty tree (`--allow-dirty` for tests), an unknown key and an `sdkconfig` older than the defaults.
 
 ## Maintaining this skill
 

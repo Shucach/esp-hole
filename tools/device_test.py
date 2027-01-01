@@ -289,6 +289,9 @@ def test_api(api, password, contract):
     check(st == 400, "/api/check without domain -> 400", st)
     st, j = api.call("/api/rules", {"list": "deny", "op": "add", "domain": "not a domain"})
     check(st == 400 and j.get("ok") is False, "invalid rule rejected", st)
+    for body in ({}, {"action": "erase"}, {"action": "install"}, {"action": "install", "version": "99.0.0"}):
+        st, j = api.call("/api/firmware", body)
+        check(st in (400, 409), f"/api/firmware refuses {body}", (st, j))
     st, j = api.call("/api/settings", {"hostname": "Bad_Name!"})
     check(st == 400 and "hostname" in j.get("error", ""), "invalid setting rejected", j)
     # more built-in lists than the database holds: refused before any download, nothing stored

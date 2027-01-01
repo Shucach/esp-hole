@@ -26,6 +26,8 @@ int main(int argc, char **argv)
     test_edges();
     printf("app...\n");
     test_app();
+    printf("fw...\n");
+    test_fw();
     printf("gravity...\n");
     test_gravity();
     printf("qlog...\n");

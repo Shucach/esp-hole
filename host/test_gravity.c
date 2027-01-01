@@ -240,6 +240,34 @@ void test_gravity(void)
     CHECK(atomic_load(&s_lookups) > 0);
     CHECK_EQ_INT(atomic_load(&s_misses), 0);
 
+    /* The inactive slot is lent to a firmware image: blocking goes on, the
+     * database survives a restart next to the image, later builds reuse the slot. */
+    gravity_get_info(&gi);
+    const int active = gi.slot;
+    const int lent = gravity_slot_borrow();
+    CHECK_EQ_INT(lent, 1 - active);
+    bldb_slot_t *ls = lent ? &b : &a;
+    memset(slot_mem_raw(ls), 0xE9, GSLOT); /* the whole slot is overwritten */
+    CHECK(gm("always.blocked.test"));
+    gravity_slot_return();
+    gravity_get_info(&gi);
+    CHECK(gi.valid && gi.slot == active && !gi.fallback_valid);
+    CHECK_EQ_INT(gravity_init(&b, &a), BLDB_OK); /* the slots may come in another order */
+    CHECK(gm("always.blocked.test"));
+    CHECK_EQ_INT(gravity_init(&a, &b), BLDB_OK);
+    CHECK_EQ_INT(build("fw", 400, "always.blocked.test", NULL), BLDB_OK);
+    CHECK(gm("h399.fw.test"));
+
+    /* A slot that must not be written (previous firmware, see storage_lock):
+     * every build fails, the active database stays. */
+    gravity_get_info(&gi);
+    slot_mem_faults(&a, 0, true, false);
+    slot_mem_faults(&b, 0, true, false);
+    CHECK(build("locked", 10, NULL, NULL) != BLDB_OK);
+    CHECK(gm("h399.fw.test"));
+    slot_mem_faults(&a, -1, false, false);
+    slot_mem_faults(&b, -1, false, false);
+
     /* Factory reset of the blocklist. */
     CHECK_EQ_INT(gravity_erase_all(), 0);
     gravity_get_info(&gi);

@@ -41,6 +41,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "fw_update.h"
 #include "gravity.h"
 #include "plat.h"
 #include "qlog.h"
@@ -161,17 +162,23 @@ static bool client_is_local(httpd_req_t *req)
     return false;
 }
 
-/* ---- sessions (components/eh_app/auth.c) ---------------------------------- */
-
-static volatile int s_admin_set = -1; /* cached config_admin_is_set() */
-
-static bool admin_set(void)
+/* The client in the login lockout. */
+static uint32_t client_key(httpd_req_t *req)
 {
-    if (s_admin_set < 0) {
-        s_admin_set = config_admin_is_set() ? 1 : 0;
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&ss, &sl) != 0) {
+        return 0;
     }
-    return s_admin_set == 1;
+#if CONFIG_LWIP_IPV6
+    if (ss.ss_family == AF_INET6) {
+        return net_client_key6(((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr);
+    }
+#endif
+    return ((struct sockaddr_in *)&ss)->sin_addr.s_addr;
 }
+
+/* ---- sessions (components/eh_app/auth.c) ---------------------------------- */
 
 static bool auth_header(httpd_req_t *req, char *h, size_t cap)
 {
@@ -195,7 +202,7 @@ static esp_err_t gate(httpd_req_t *req, bool need_auth)
     if (!need_auth) {
         return ESP_OK;
     }
-    if (!admin_set()) {
+    if (!config_admin_is_set()) {
         send_json_msg(req, "401 Unauthorized", false, "setup required");
         return ESP_FAIL;
     }
@@ -268,7 +275,7 @@ static esp_err_t h_auth(httpd_req_t *req)
     if (!w) {
         return ESP_FAIL;
     }
-    jw_bool(w, "setup", !admin_set());
+    jw_bool(w, "setup", !config_admin_is_set());
     jw_bool(w, "auth", token_valid(req, false));
     jw_bool(w, "wifi_configured", ws.configured);
     jw_bool(w, "connected", ws.connected);
@@ -283,8 +290,8 @@ static esp_err_t h_login(httpd_req_t *req)
     if (gate(req, false) != ESP_OK) {
         return ESP_OK;
     }
-    uint32_t now = plat_uptime_s();
-    uint32_t wait = auth_login_wait(now);
+    uint32_t now = plat_uptime_s(), client = client_key(req);
+    uint32_t wait = auth_login_wait(client, now);
     if (wait) {
         char m[64];
         snprintf(m, sizeof(m), "too many attempts, wait %u s", (unsigned)wait);
@@ -295,11 +302,11 @@ static esp_err_t h_login(httpd_req_t *req)
         return send_json_msg(req, "400 Bad Request", false, "invalid JSON");
     }
     const char *pw = json_str(j, "password");
-    bool ok = pw && admin_set() && config_admin_check(pw);
+    bool ok = pw && config_admin_is_set() && config_admin_check(pw);
     cJSON_Delete(j);
-    auth_login_result(ok, now);
+    auth_login_result(client, ok, now);
     if (!ok) {
-        ESP_LOGW(TAG, "failed login (%u)", (unsigned)auth_login_failures());
+        ESP_LOGW(TAG, "failed login (%u)", (unsigned)auth_login_failures(client));
         return send_json_msg(req, "401 Unauthorized", false, "wrong password");
     }
     char tok[AUTH_TOKEN_LEN + 1];
@@ -325,7 +332,7 @@ static esp_err_t h_logout(httpd_req_t *req)
 /* Setup: allowed without login only while no admin password exists. */
 static esp_err_t setup_gate(httpd_req_t *req)
 {
-    if (!admin_set()) {
+    if (!config_admin_is_set()) {
         return gate(req, false);
     }
     return gate(req, true);
@@ -340,12 +347,16 @@ static esp_err_t h_setup(httpd_req_t *req)
     if (!j) {
         return send_json_msg(req, "400 Bad Request", false, "invalid JSON");
     }
+    if (setup_gate(req) != ESP_OK) { /* the console may have set a password while the body came in */
+        cJSON_Delete(j);
+        return ESP_OK;
+    }
     const char *ssid = json_str(j, "ssid");
     const char *pass = json_str(j, "pass");
     const char *admin = json_str(j, "admin_password");
     char msg[96] = "";
     bool ok = true;
-    if (!admin_set() && (!admin || strlen(admin) < 8)) {
+    if (!config_admin_is_set() && (!admin || strlen(admin) < 8)) {
         ok = false;
         snprintf(msg, sizeof(msg), "admin password (8-64 characters) is required");
     }
@@ -354,7 +365,6 @@ static esp_err_t h_setup(httpd_req_t *req)
             ok = false;
             snprintf(msg, sizeof(msg), "admin password must be 8-64 characters");
         } else {
-            s_admin_set = 1;
             auth_session_drop_all();
         }
     }
@@ -483,6 +493,34 @@ static void write_update(jw_t *w)
     jw_close(w, '}');
 }
 
+static const char *fw_state_str(fw_state_t s)
+{
+    switch (s) {
+    case FW_CHECKING: return "checking";
+    case FW_DOWNLOADING: return "downloading";
+    case FW_RESTARTING: return "restarting";
+    case FW_TESTING: return "testing";
+    default: return "idle";
+    }
+}
+
+static void write_fw(jw_t *w)
+{
+    fw_status_t f;
+    fw_update_get_status(&f);
+    jw_open(w, "fw", '{');
+    jw_str(w, "state", fw_state_str(f.state));
+    jw_str(w, "available", f.available);
+    jw_bool(w, "prerelease", f.available_pre);
+    jw_bool(w, "usb", f.needs_usb);
+    jw_int(w, "bytes", f.bytes);
+    jw_int(w, "total", f.total);
+    jw_str(w, "result", f.result);
+    jw_str(w, "event", fw_rec_name(f.rec.state));
+    jw_str(w, "event_version", f.rec.version);
+    jw_close(w, '}');
+}
+
 static esp_err_t h_status(httpd_req_t *req)
 {
     GATE(req);
@@ -590,6 +628,7 @@ static esp_err_t h_status(httpd_req_t *req)
     jw_close(w, ']');
     write_db(w);
     write_update(w);
+    write_fw(w);
     jw_open(w, "rules", '{');
     jw_int(w, "allow", rules_count(RULES_ALLOW));
     jw_int(w, "deny", rules_count(RULES_DENY));
@@ -931,7 +970,68 @@ static esp_err_t h_update(httpd_req_t *req)
         return send_json_msg(req, "409 Conflict", false, "clock not synchronised yet (NTP) - needed for TLS");
     }
     bool ok = updater_trigger(force);
-    return send_json_msg(req, ok ? NULL : "409 Conflict", ok, ok ? "update started" : "update already running");
+    return send_json_msg(req, ok ? NULL : "409 Conflict", ok, ok ? "update started" : "another update is running");
+}
+
+/* ---- firmware ------------------------------------------------------------- */
+
+static esp_err_t h_firmware_get(httpd_req_t *req)
+{
+    GATE(req);
+    char *notes = malloc(FW_NOTES_MAX + 1);
+    if (!notes) {
+        return send_json_msg(req, "500 Internal Server Error", false, "out of memory");
+    }
+    fw_update_notes(notes, FW_NOTES_MAX + 1);
+    fw_status_t f;
+    fw_update_get_status(&f);
+    jw_t *w = jw_begin(req);
+    if (w) {
+        jw_str(w, "version", esp_app_get_description()->version);
+        jw_bool(w, "supported", f.supported);
+        jw_bool(w, "auto_check", f.auto_check);
+        jw_bool(w, "allow_prerelease", f.allow_pre);
+        jw_int(w, "last_check", f.last_check);
+        jw_str(w, "notes", notes);
+        write_fw(w);
+    }
+    free(notes);
+    return w ? jw_end(w) : ESP_FAIL;
+}
+
+static esp_err_t h_firmware_post(httpd_req_t *req)
+{
+    GATE(req);
+    cJSON *j = read_json(req, 256);
+    const char *action = j ? json_str(j, "action") : NULL;
+    bool on = false, ok = false;
+    char msg[96] = "action, auto_check or allow_prerelease required";
+    if (j && json_bool(j, "auto_check", &on)) {
+        ok = fw_update_set_auto(on) == ESP_OK;
+        snprintf(msg, sizeof(msg), "%s", ok ? "saved" : "could not save to flash");
+    } else if (j && json_bool(j, "allow_prerelease", &on)) {
+        ok = fw_update_set_pre(on, msg, sizeof(msg));
+        if (ok) {
+            snprintf(msg, sizeof(msg), "saved");
+        }
+    } else if (action && strcmp(action, "seen") == 0) {
+        fw_update_seen();
+        ok = true;
+        snprintf(msg, sizeof(msg), "message closed");
+    } else if (action && (strcmp(action, "check") == 0 || strcmp(action, "install") == 0)) {
+        if (!wifi_mgr_connected() || !time_synced()) {
+            snprintf(msg, sizeof(msg), "needs a network connection and the time (NTP)");
+        } else if (action[0] == 'c') {
+            ok = fw_update_check(msg, sizeof(msg));
+        } else {
+            ok = fw_update_install(json_str(j, "version"), msg, sizeof(msg));
+        }
+        if (ok) {
+            snprintf(msg, sizeof(msg), "%s", action[0] == 'c' ? "looking for a new version" : "update started");
+        }
+    }
+    cJSON_Delete(j);
+    return send_json_msg(req, ok ? NULL : "400 Bad Request", ok, msg);
 }
 
 /* ---- rules ---------------------------------------------------------------- */
@@ -1027,6 +1127,7 @@ static esp_err_t h_blocking(httpd_req_t *req)
         pause = 0;
     }
     dns_engine_set_blocking(en, en ? 0 : (uint32_t)pause);
+    bool saved = true;
     if (en || pause == 0) {
         /* persistent switch; a timed pause is not persisted */
         eh_settings_t *s = malloc(sizeof(*s));
@@ -1035,12 +1136,14 @@ static esp_err_t h_blocking(httpd_req_t *req)
             if (s->blocking_enabled != en) {
                 s->blocking_enabled = en;
                 char err[96];
-                config_set(s, err, sizeof(err));
+                saved = config_set(s, err, sizeof(err)) == ESP_OK;
             }
             free(s);
         }
     }
-    return send_json_msg(req, NULL, true, en ? "blocking enabled" : "blocking disabled");
+    return send_json_msg(req, NULL, true, !saved ? "changed until the next restart, could not be saved now"
+                                          : en   ? "blocking enabled"
+                                                 : "blocking disabled");
 }
 
 static esp_err_t h_check(httpd_req_t *req)
@@ -1095,6 +1198,10 @@ static void restart_task(void *arg)
 static esp_err_t h_reboot(httpd_req_t *req)
 {
     GATE(req);
+    if (fw_update_pending()) { /* it would bring the previous firmware back */
+        return send_json_msg(req, "409 Conflict", false,
+                             "the new firmware is still being tested, try again in a minute");
+    }
     send_json_msg(req, NULL, true, "restarting");
     xTaskCreate(restart_task, "restart", 3072, NULL, 5, NULL);
     return ESP_OK;
@@ -1339,6 +1446,8 @@ esp_err_t web_start(void)
         {"/api/lists", HTTP_GET, h_lists_get},
         {"/api/lists", HTTP_POST, h_lists_post},
         {"/api/update", HTTP_POST, h_update},
+        {"/api/firmware", HTTP_GET, h_firmware_get},
+        {"/api/firmware", HTTP_POST, h_firmware_post},
         {"/api/rules", HTTP_GET, h_rules_get},
         {"/api/rules", HTTP_POST, h_rules_post},
         {"/api/blocking", HTTP_POST, h_blocking},

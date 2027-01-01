@@ -47,6 +47,13 @@ bool updater_trigger(bool force);
  * false: an update is running or no memory.
  */
 bool updater_try_sources(const cfg_source_t *src);
+/*
+ * Lists and firmware share the heap for TLS and the inactive slot: only one
+ * update at a time.  claim: false = an update is running; until release no
+ * list update starts.
+ */
+bool updater_claim(void);
+void updater_release(void);
 /* Scheduler, called about once a minute. */
 void updater_tick(void);
 void updater_get_status(updater_status_t *st);

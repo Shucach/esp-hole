@@ -19,7 +19,7 @@ const catalogC = readFileSync(fileURLToPath(new URL('../../components/eh_app/cat
 const hagezi = catalogC.match(/#define HAGEZI "([^"]+)"/)[1];
 export const CATALOG = [...catalogC.matchAll(/\{"([^"]+)",\s*(HAGEZI )?"([^"]+)",\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*([01])\}/g)]
   .map(m => ({ name: m[1], url: (m[2] ? hagezi : '') + m[3], about: m[4], domains: +m[5], kb: +m[6], on: m[7] === '1' }));
-const FIT_KB = 1334; /* upd_fit_kb() of a C3 slot */
+const FIT_KB = 1241; /* upd_fit_kb() of a C3 slot */
 export const OFFERED = CATALOG.filter(c => c.kb <= FIT_KB);
 
 export function createMock(opts = {}) {
@@ -49,6 +49,12 @@ export function createMock(opts = {}) {
     result: 'database updated: 91974 domains',
     wasTrial: false,
     alert: { kind: 'none', list: '', since: 0 }, // like upd_alert_step()
+    version: 'mock',
+    /* published: what the next check finds; phase of an installation: see fwStep() */
+    fw: { state: 'idle', available: '', prerelease: false, usb: false, bytes: 0, total: 0, result: '', event: 'none', event_version: '' },
+    fwAuto: true, fwLastCheck: 0, fwNotes: '', fwFails: '', // fwFails: 'download' | 'trial'
+    published: { version: '1.3.0', notes: 'Faster <b>lookups</b>.\nFixes.', usb: false },
+    fwPre: false, publishedPre: null, // newer pre-release, found only with the option on
     requests: [], // [{method, path, body}] for assertions
   };
   const t0 = st.now();
@@ -73,7 +79,7 @@ export function createMock(opts = {}) {
       types: { A: 800, AAAA: 300, HTTPS: 100, PTR: 10, SVCB: 0, TXT: 4, SRV: 0, other: 20 } });
     const pause = st.blocking.enabled ? 0 : Math.max(0, st.blocking.pauseUntil - st.now());
     return {
-      version: 'mock', idf: 'v5.5.7', chip: 'esp32c3', uptime: 3725, time: st.now(), time_synced: true,
+      version: st.version, idf: 'v5.5.7', chip: 'esp32c3', uptime: 3725, time: st.now(), time_synced: true,
       reset_reason: 'power-on', boots: 3,
       heap: { free: 120000, min: 90000, largest: 80000, total: 300000 },
       wifi: { connected: true, ssid: 'HomeNet <5G>', ip: '192.168.1.2', gw: '192.168.1.1', mask: '255.255.255.0',
@@ -89,10 +95,11 @@ export function createMock(opts = {}) {
       ],
       db: dbBody(),
       update: updateBody(),
+      fw: { ...st.fw },
       rules: { allow: st.rules.allow.length, deny: st.rules.deny.length },
     };
   };
-  const dbBody = () => ({ valid: true, domains: 91974, wildcards: 12, bytes: 820000, capacity: 1409024, fit_kb: FIT_KB,
+  const dbBody = () => ({ valid: true, domains: 91974, wildcards: 12, bytes: 820000, capacity: 1310720, fit_kb: FIT_KB,
     generation: 4, kind: 'merged', built_at: t0 - 3600, slot: 'B', fallback: true,
     sources: [{ name: 'StevenBlack', valid: 91974, invalid: 0 }] });
   const updateBody = () => ({ running: !!st.trial, trial: !!st.trial || st.wasTrial, state: st.trial ? 'downloading' : 'idle', source: -1, bytes: 0, total: -1, keys: 0,
@@ -107,6 +114,33 @@ export function createMock(opts = {}) {
     st.result = bad ? 'not saved: ' + bad.name + ': database capacity exceeded' : 'database updated: 101632 domains';
     st.trial = null;
   }
+
+  /* like fw_update.c, one step per GET of the firmware state */
+  function fwStep() {
+    const f = st.fw;
+    if (f.state === 'checking') {
+      const pre = st.fwPre && !!st.publishedPre, p = pre ? st.publishedPre : st.published;
+      Object.assign(f, { state: 'idle', available: p ? p.version : '', prerelease: pre, usb: !!p && p.usb, result: p ? (pre ? 'pre-release ' : 'version ') + p.version + ' is available' : 'up to date' });
+      st.fwNotes = p ? p.notes : '';
+      st.fwLastCheck = st.now();
+    } else if (f.state === 'downloading' && f.bytes < f.total) {
+      f.bytes += f.total / 2;
+    } else if (f.state === 'downloading') {
+      if (st.fwFails === 'download') Object.assign(f, { state: 'idle', result: 'not installed: the downloaded file is damaged (checksum)' });
+      else f.state = 'restarting';
+    } else if (f.state === 'testing' && ++st.fwTests > 1) {
+      Object.assign(f, { state: 'idle', event: 'updated' });
+    }
+  }
+  /* the restart at the end of an installation: the sessions are gone */
+  st.restart = () => {
+    const f = st.fw;
+    st.tokens.clear();
+    st.fwTests = 0;
+    const bad = st.fwFails === 'trial', v = f.available;
+    if (!bad) st.version = v;
+    Object.assign(f, { state: bad ? 'idle' : 'testing', available: '', prerelease: false, bytes: 0, total: 0, result: '', event: bad ? 'rolled_back' : 'installing', event_version: v });
+  };
 
   function handle(method, url, headers = {}, bodyText = '') {
     const u = new URL(url, 'http://esphole.lan');
@@ -126,7 +160,7 @@ export function createMock(opts = {}) {
     switch (key) {
       case 'GET /api/auth':
         return { status: 200, body: { setup, auth: authed(headers), wifi_configured: st.wifiConfigured,
-          connected: st.wifiConfigured, ap: !st.wifiConfigured, hostname: '', version: 'mock' } };
+          connected: st.wifiConfigured, ap: !st.wifiConfigured, hostname: '', version: st.version } };
       case 'POST /api/login': {
         const wait = st.lockUntil - st.now();
         if (wait > 0) return fail(429, 'too many attempts, wait ' + wait + ' s');
@@ -226,6 +260,24 @@ export function createMock(opts = {}) {
         return ok(st.trial ? 'checking the new lists, they are saved if they fit' : 'saved');
       }
       case 'POST /api/update': st.updates++; return ok('update started');
+      case 'GET /api/firmware':
+        fwStep();
+        return { status: 200, body: { version: st.version, supported: true, auto_check: st.fwAuto, allow_prerelease: st.fwPre, last_check: st.fwLastCheck, notes: st.fwNotes, fw: { ...st.fw } } };
+      case 'POST /api/firmware':
+        if (typeof body.auto_check === 'boolean') { st.fwAuto = body.auto_check; return ok('saved'); }
+        if (typeof body.allow_prerelease === 'boolean') {
+          if (st.fw.state !== 'idle') return fail(400, 'a firmware update is running, try again when it is finished');
+          st.fwPre = body.allow_prerelease;
+          if (!st.fwPre && st.fw.prerelease) Object.assign(st.fw, { available: '', prerelease: false, usb: false, result: '' });
+          return ok('saved');
+        }
+        if (body.action === 'seen') { st.fw.event = 'none'; return ok('message closed'); }
+        if (!['check', 'install'].includes(body.action)) return fail(400, 'action, auto_check or allow_prerelease required');
+        if (st.fw.state !== 'idle' || st.trial) return fail(400, 'another update is running, try again when it is finished');
+        if (body.action === 'check') { st.fw.state = 'checking'; return ok('looking for a new version'); }
+        if (!st.fw.available || st.fw.usb || body.version !== st.fw.available) return fail(400, 'this version is not available, check for updates first');
+        Object.assign(st.fw, { state: 'downloading', bytes: 0, total: 1100000 });
+        return ok('update started');
       case 'GET /api/rules': return { status: 200, body: { allow: [...st.rules.allow], deny: [...st.rules.deny], max: 256 } };
       case 'POST /api/rules': {
         const l = st.rules[body.list];
@@ -268,7 +320,9 @@ export function createMock(opts = {}) {
         st.adminPassword = body.new;
         st.tokens.clear();
         return ok('password changed, please log in again');
-      case 'POST /api/reboot': return ok('restarting');
+      case 'POST /api/reboot':
+        if (st.fw.state === 'testing') return fail(409, 'the new firmware is still being tested, try again in a minute');
+        return ok('restarting');
       case 'POST /api/factory-reset':
         if (body.confirm !== 'RESET') return fail(400, 'confirm must be "RESET"');
         return ok('factory reset; the device restarts in setup mode');

@@ -16,6 +16,11 @@ starts: without it a reboot loop erases the same flash sectors on every boot.
 And that request bodies are parsed with json_parse_body() (depth limit), never
 with cJSON_Parse(): nested JSON overflows the httpd stack and reboots the device.
 
+And the fail-safe of the firmware update: fw_update_boot() runs before
+storage_init() (it locks the slot that holds the previous firmware) and
+updater_init() before fw_update_start(); FW_LAYOUT matches the partition tables
+(three equal application slots, no more).
+
 Usage: check_init_order.py [path/to/app_main.c]   exit 1 on violation
 """
 import glob
@@ -24,10 +29,11 @@ import sys
 
 NET_INIT = "wifi_mgr_start("
 # Calls that open sockets or need the tcpip thread / default event loop.
-NEEDS_NET = ["dns_engine_start(", "web_start(", "updater_init(", "monitor_start(", "console_start("]
+NEEDS_NET = ["dns_engine_start(", "web_start(", "updater_init(", "monitor_start(", "console_start(",
+             "fw_update_start("]
 # Calls that must run before Wi-Fi starts (it reads settings and pushes
 # netinfo/captive state into the DNS engine).
-NEEDS_BEFORE = ["config_init(", "config_apply(", "rules_init(", "storage_init("]
+NEEDS_BEFORE = ["config_init(", "config_apply(", "rules_init(", "storage_init(", "fw_update_boot("]
 
 
 def body_of_app_main(src):
@@ -73,6 +79,28 @@ def check_json_parse():
     return fails
 
 
+def check_firmware_update(body):
+    fails = 0
+    for first, then in (("fw_update_boot(", "storage_init("), ("updater_init(", "fw_update_start(")):
+        if not -1 < body.find(first) < body.find(then):
+            print(f"FAIL: {first}) must run before {then})")
+            fails += 1
+    for path in ("partitions_4mb.csv", "partitions_8mb.csv"):
+        rows = [[c.strip() for c in line.split(",")] for line in open(path) if line.strip() and line[0] != "#"]
+        apps = [r for r in rows if r[1] == "app"]
+        if [r[2] for r in apps] != ["ota_0", "ota_1", "ota_2"] or len({r[4] for r in apps}) != 1:
+            print(f"FAIL: {path}: needs exactly ota_0..ota_2 of the same size (storage.c)")
+            fails += 1
+        if not any(r[2] == "ota" for r in rows):
+            print(f"FAIL: {path}: no otadata partition")
+            fails += 1
+        size = int(apps[0][4], 16)
+        if f"{size:#x}" not in open("tools/release.py").read().lower():
+            print(f"FAIL: tools/release.py does not know the slot size {size:#x} of {path}")
+            fails += 1
+    return fails
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "main/app_main.c"
     src = open(path, encoding="utf-8").read()
@@ -86,7 +114,7 @@ def main():
     if net < 0:
         print(f"FAIL: {NET_INIT}) not called in app_main()")
         return 1
-    fails = check_build_lock() + check_write_counter() + check_json_parse()
+    fails = check_build_lock() + check_write_counter() + check_json_parse() + check_firmware_update(body)
     for call in NEEDS_NET:
         pos = body.find(call)
         if pos < 0:

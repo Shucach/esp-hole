@@ -11,6 +11,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "fw_update.h"
 #include "plat.h"
 #include "sdkconfig.h"
 #include "ui_logic.h"
@@ -86,6 +87,9 @@ static void monitor_task(void *arg)
         }
         if (tick % (60000 / TICK_MS) == (20000 / TICK_MS)) {
             updater_tick();
+        }
+        if (tick % (60000 / TICK_MS) == (50000 / TICK_MS)) {
+            fw_update_tick();
         }
         if (tick % (600000 / TICK_MS) == 0) {
             ESP_LOGI(TAG, "uptime %u s, heap free %u (min %u, largest %u), dns pending %u", (unsigned)plat_uptime_s(),

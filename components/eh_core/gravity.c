@@ -215,6 +215,19 @@ int gravity_compact_if_needed(void)
     return r;
 }
 
+int gravity_slot_borrow(void)
+{
+    plat_mutex_lock(s_build);
+    int target = s_active < 0 ? 0 : 1 - s_active;
+    slot_unmap(target);
+    return target;
+}
+
+void gravity_slot_return(void)
+{
+    plat_mutex_unlock(s_build);
+}
+
 int gravity_erase_all(void)
 {
     plat_mutex_lock(s_build);

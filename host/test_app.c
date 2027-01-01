@@ -712,35 +712,132 @@ static void t_auth(void)
     auth_session_new(t1, now + 12 + AUTH_IDLE_S);
     CHECK(auth_session_check(t1, now + 12 + AUTH_IDLE_S, false));
 
+    /* 7 days at most, however busy */
+    auth_init();
+    auth_session_new(t1, now);
+    for (uint32_t t = 0; t < AUTH_MAX_S; t += AUTH_IDLE_S / 2) {
+        CHECK(auth_session_check(t1, now + t, true));
+    }
+    CHECK(!auth_session_check(t1, now + AUTH_MAX_S, true));
+
     /* lockout: 4 free failures, then 30 s doubling up to 900 s */
     auth_init();
     now = 5000;
     for (int i = 0; i < AUTH_FREE_FAILS - 1; i++) {
-        auth_login_result(false, now);
-        CHECK_EQ_INT(auth_login_wait(now), 0);
+        auth_login_result(7, false, now);
+        CHECK_EQ_INT(auth_login_wait(7, now), 0);
     }
-    auth_login_result(false, now);
-    CHECK_EQ_INT(auth_login_failures(), 5);
-    CHECK_EQ_INT(auth_login_wait(now), 30);
-    CHECK_EQ_INT(auth_login_wait(now + 10), 20);
-    CHECK_EQ_INT(auth_login_wait(now + 30), 0);
-    auth_login_result(false, now + 30);
-    CHECK_EQ_INT(auth_login_wait(now + 30), 60);
+    auth_login_result(7, false, now);
+    CHECK_EQ_INT(auth_login_failures(7), 5);
+    CHECK_EQ_INT(auth_login_wait(7, now), 30);
+    CHECK_EQ_INT(auth_login_wait(7, now + 10), 20);
+    CHECK_EQ_INT(auth_login_wait(7, now + 30), 0);
+    auth_login_result(7, false, now + 30);
+    CHECK_EQ_INT(auth_login_wait(7, now + 30), 60);
     static const uint32_t expect[] = {120, 240, 480, 900, 900, 900};
     for (int i = 0; i < 6; i++) {
-        auth_login_result(false, now);
-        CHECK_EQ_INT(auth_login_wait(now), expect[i]);
+        auth_login_result(7, false, now);
+        CHECK_EQ_INT(auth_login_wait(7, now), expect[i]);
     }
-    auth_login_result(true, now);
-    CHECK_EQ_INT(auth_login_wait(now), 0);
-    CHECK_EQ_INT(auth_login_failures(), 0);
+    auth_login_result(7, true, now);
+    CHECK_EQ_INT(auth_login_wait(7, now), 0);
+    CHECK_EQ_INT(auth_login_failures(7), 0);
     /* uptime wrap does not lock forever */
     auth_init();
     for (int i = 0; i < AUTH_FREE_FAILS; i++) {
-        auth_login_result(false, 0xFFFFFFF0u);
+        auth_login_result(7, false, 0xFFFFFFF0u);
     }
-    CHECK_EQ_INT(auth_login_wait(0xFFFFFFF0u), 30);
-    CHECK_EQ_INT(auth_login_wait(0x0000000Eu), 0);
+    CHECK_EQ_INT(auth_login_wait(7, 0xFFFFFFF0u), 30);
+    CHECK_EQ_INT(auth_login_wait(7, 0x0000000Eu), 0);
+}
+
+/* The lockout is per client. */
+static void t_auth_clients(void)
+{
+    auth_init();
+    uint32_t now = 5000;
+    for (int i = 0; i < AUTH_FREE_FAILS; i++) {
+        auth_login_result(1, false, now);
+    }
+    CHECK_EQ_INT(auth_login_wait(1, now), 30);
+    CHECK_EQ_INT(auth_login_wait(2, now), 0); /* the admin still gets in */
+    auth_login_result(2, true, now);
+    CHECK_EQ_INT(auth_login_wait(1, now), 30); /* which does not free the attacker */
+    CHECK_EQ_INT(auth_login_failures(1), 5);
+    CHECK_EQ_INT(auth_login_failures(2), 0);
+
+    /* forgotten after a day */
+    CHECK_EQ_INT(auth_login_wait(1, now + AUTH_FORGET_S), 0);
+    auth_login_result(1, false, now + AUTH_FORGET_S);
+    CHECK_EQ_INT(auth_login_failures(1), 1);
+
+    /* an attacker with many addresses does not get free attempts for ever */
+    auth_init();
+    int tries = 0;
+    for (uint32_t c = 100; c < 400; c++) {
+        if (auth_login_wait(c, now) == 0) {
+            auth_login_result(c, false, now);
+            tries++;
+        }
+    }
+    CHECK(tries >= AUTH_LOGIN_CLIENTS);
+    CHECK(tries <= AUTH_LOGIN_CLIENTS * AUTH_FREE_FAILS);
+    uint32_t w = auth_login_wait(9999, now);
+    CHECK(w > 0 && w <= AUTH_LOCK_BASE_S);
+    CHECK_EQ_INT(auth_login_wait(9999, now + w), 0);
+    auth_login_reset();
+    CHECK_EQ_INT(auth_login_wait(9999, now), 0);
+
+    /* who has logged in before is not affected by all of that */
+    auth_login_result(50, true, now);
+    for (uint32_t c = 100; c < 400; c++) {
+        if (auth_login_wait(c, now) == 0) {
+            auth_login_result(c, false, now);
+        }
+    }
+    CHECK(auth_login_wait(9999, now) > 0);
+    CHECK_EQ_INT(auth_login_wait(50, now), 0);
+    for (int i = 1; i <= AUTH_FREE_FAILS; i++) { /* but is counted like everybody */
+        CHECK_EQ_INT(auth_login_wait(50, now), 0);
+        auth_login_result(50, false, now);
+        CHECK_EQ_INT(auth_login_failures(50), i);
+    }
+    CHECK_EQ_INT(auth_login_wait(50, now), 30);
+    /* and other addresses do not wipe that */
+    for (uint32_t c = 1000; c < 1100; c++) {
+        auth_login_result(c, false, now + 20);
+    }
+    CHECK_EQ_INT(auth_login_failures(50), AUTH_FREE_FAILS);
+    CHECK_EQ_INT(auth_login_wait(50, now + 20), 10);
+    auth_login_result(50, false, now + 30);
+    CHECK_EQ_INT(auth_login_wait(50, now + 30), 60);
+    CHECK_EQ_INT(auth_login_wait(50, now + 30 + AUTH_FORGET_S), 0);
+    /* the last few are remembered */
+    auth_login_reset();
+    for (uint32_t c = 1; c <= AUTH_KNOWN_CLIENTS + 1; c++) {
+        auth_login_result(c, true, now);
+        auth_login_result(c, true, now);
+    }
+    for (uint32_t c = 100; c < 400; c++) {
+        if (auth_login_wait(c, now) == 0) {
+            auth_login_result(c, false, now);
+        }
+    }
+    CHECK(auth_login_wait(1, now) > 0);
+    for (uint32_t c = 2; c <= AUTH_KNOWN_CLIENTS + 1; c++) {
+        CHECK_EQ_INT(auth_login_wait(c, now), 0);
+    }
+    auth_init();
+
+    /* number of an IPv6 client: its /64, or the IPv4 address in it */
+    uint8_t a[16], b[16];
+    CHECK(net_parse_ip6("fe80::1", a) && net_parse_ip6("fe80::1234:5", b));
+    CHECK_EQ_INT(net_client_key6(a), net_client_key6(b));
+    CHECK(net_parse_ip6("fd00:0:0:1::1", b));
+    CHECK(net_client_key6(a) != net_client_key6(b));
+    uint32_t ip = 0;
+    CHECK(net_parse_ip6("::ffff:192.168.1.5", a) && net_parse_ip4("192.168.1.5", &ip));
+    CHECK_EQ_INT(net_client_key6(a), ip);
 }
 
 /* ---- updater policy -------------------------------------------------------- */
@@ -968,6 +1065,12 @@ static void t_upd(void)
     CHECK(!upd_db_matches(&s, meta, true)); /* disabled but still in the DB */
     meta[0].url_hash = 0;
     CHECK(upd_db_matches(&s, meta, true));
+    CHECK(!upd_any_source(&s));
+    CHECK(upd_db_matches(&s, meta, false)); /* no lists, no database: nothing to do */
+    s.sources[0].enabled = 1;
+    CHECK(upd_any_source(&s));
+    CHECK(!upd_db_matches(&s, meta, false));
+    s.sources[0].enabled = 0;
 
     memset(meta, 0, sizeof(meta));
     CHECK_EQ_INT(upd_last_good(100, meta, 50), 100);
@@ -992,8 +1095,8 @@ static void t_upd(void)
 
 /* ---- built-in lists and the capacity check ------------------------------ */
 
-#define C3_SLOT 0x158000u
-#define S3_SLOT 0x2E8000u
+#define C3_SLOT 0x140000u /* partitions_4mb.csv */
+#define S3_SLOT 0x290000u /* partitions_8mb.csv */
 
 static void pick(cfg_source_t *src, const char *url)
 {
@@ -1062,9 +1165,9 @@ static void t_fit(void)
     cfg_source_t a[EH_MAX_SOURCES], b[EH_MAX_SOURCES];
     eh_settings_t d;
     memset(meta, 0, sizeof(meta));
-    CHECK_EQ_INT(upd_fit_kb(C3_SLOT), 1334);
+    CHECK_EQ_INT(upd_fit_kb(C3_SLOT), 1241);
 
-    /* a new device starts with three lists and at least a fifth of the slot free */
+    /* a new device starts with three lists and a sixth of the slot free for their growth */
     settings_defaults(&d, 34);
     CHECK_EQ_STR(d.sources[0].name, "StevenBlack");
     CHECK_EQ_STR(d.sources[1].name, "EasyPrivacy");
@@ -1074,7 +1177,7 @@ static void t_fit(void)
     for (int i = 0; i < EH_MAX_SOURCES; i++) {
         def += d.sources[i].enabled ? upd_source_kb(&d.sources[i], meta) : 0;
     }
-    CHECK(def > 1000 && def <= C3_SLOT / 1024 * 8 / 10);
+    CHECK(def > 1000 && def <= C3_SLOT / 1024 * 5 / 6);
     CHECK(upd_fits(d.sources, meta, C3_SLOT, err, sizeof(err)));
 
     /* measured: these two fail with "database capacity exceeded" on a C3 */
@@ -1082,12 +1185,14 @@ static void t_fit(void)
     pick(&a[0], cat_url("StevenBlack"));
     pick(&a[1], cat_url("Phishing Army Extended"));
     CHECK(!upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
-    CHECK_EQ_STR(err, "not saved: the selected lists need about 1765 KB, the database holds 1334 KB. "
+    CHECK_EQ_STR(err, "not saved: the selected lists need about 1765 KB, the database holds 1241 KB. "
                       "Switch some lists off");
     CHECK(upd_fits(a, meta, S3_SLOT, err, sizeof(err)));
     a[1].enabled = 0; /* disabled lists take no space */
     CHECK(upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
-    pick(&a[1], cat_url("OISD small")); /* measured: 93 % */
+    pick(&a[1], cat_url("OISD small")); /* measured: 1269 KB, fitted only before the slots shrank for updates over the air */
+    CHECK(!upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
+    pick(&a[1], cat_url("HaGeZi Gambling mini"));
     CHECK(upd_fits(a, meta, C3_SLOT, err, sizeof(err)));
     pick(&a[1], cat_url("HaGeZi TIF medium"));
     a[0].enabled = 0;
@@ -1258,6 +1363,7 @@ void test_app(void)
     t_net();
     t_net_recv();
     t_auth();
+    t_auth_clients();
     t_upd();
     t_catalog();
     t_fit();

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { JSDOM } from 'jsdom';
+import { JSDOM, VirtualConsole } from 'jsdom';
 import { CATALOG, OFFERED, createMock, mockFetch } from './mock_device.mjs';
 
 const open = [];
@@ -20,10 +20,14 @@ const contract = JSON.parse(readFileSync(path.join(here, 'api_contract.json'), '
 
 function boot(mockOpts = {}, hash = '', stored = {}) {
   const mock = createMock(mockOpts);
+  if (mockOpts.before) mockOpts.before(mock.state); /* what happened before the page was opened */
+  const vc = new VirtualConsole();
   const dom = new JSDOM(html.replace(/<script[^>]*><\/script>/g, ''), {
-    url: 'http://esphole.lan/' + hash, runScripts: 'outside-only', pretendToBeVisual: true,
+    url: 'http://esphole.lan/' + hash, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: vc,
   });
   const w = dom.window;
+  /* jsdom cannot reload a page, it only complains */
+  vc.on('jsdomError', e => { if (/navigation/.test(e.message)) w.__reloaded = true; else console.error(e); });
   w.fetch = mockFetch(mock);
   for (const k in stored) w.localStorage.setItem(k, stored[k]);
   w.confirm = () => true;
@@ -457,8 +461,8 @@ test('lists page: catalog, own list, update now', async () => {
   assert.equal(onBox(first).checked, true);
   assert.equal(ui.$$('#t-src tbody input[aria-label^=Enabled]:checked').length, 1);
   assert.equal(ui.$$('#t-src tbody button').length, 0);
-  assert.match(ui.$('#src-fit').textContent, /1 list, about 614 of 1,334 KB \(46%\)/);
-  assert.match(rowOf(ui, 'EasyPrivacy').textContent, /~43,665 domains, 28% of the space/);
+  assert.match(ui.$('#src-fit').textContent, /1 list, about 614 of 1,241 KB \(49%\)/);
+  assert.match(rowOf(ui, 'EasyPrivacy').textContent, /~43,665 domains, 30% of the space/);
   assert.equal(ui.$$('#t-src tbody select').length, 0, 'no options for the built-in lists');
   /* what can never fit into this device is not offered */
   assert.ok(OFFERED.length < CATALOG.length);
@@ -566,7 +570,7 @@ test('lists page: a selection that does not fit is not saved', async () => {
   await until(() => rowOf(ui, 'HaGeZi Fake'), 'catalog');
   /* known sizes: refused before anything is sent */
   tick(ui, onBox(rowOf(ui, 'Phishing Army')), true);
-  assert.match(ui.$('#src-fit').textContent, /1,765 of 1,334 KB \(132%\).*Too much/);
+  assert.match(ui.$('#src-fit').textContent, /1,765 of 1,241 KB \(142%\).*Too much/);
   assert.ok(ui.$('#src-fit').classList.contains('warn'));
   ui.$('#b-src-save').click();
   assert.match(ui.$('#toast').textContent, /Not saved/);
@@ -593,6 +597,123 @@ test('lists page: a selection that does not fit is not saved', async () => {
   tick(ui, onBox(rowOf(ui, 'StevenBlack')), false);
   ui.$('#b-src-save').click();
   await until(() => ui.mock.state.sources.length === 0, 'saved at once');
+  close(ui);
+});
+
+/* the banner on every page and the Firmware card in Settings */
+const fwText = ui => (ui.$('#fw-alert').classList.contains('hidden') ? '' : ui.$('#fw-alert').textContent);
+const fwBtn = (ui, text) => [...ui.$$('#fw-alert button')].find(b => b.textContent === text);
+
+test('firmware: new version is offered on every page and installed with one button', async () => {
+  const ui = boot({}, '#dash');
+  const m = ui.mock.state;
+  Object.assign(m.fw, { available: '1.3.0' });
+  m.fwNotes = m.published.notes;
+  await until(() => visible(ui, 'p-login'), 'login page');
+  assert.equal(fwText(ui), '', 'nothing is told before the login');
+  await login(ui);
+  await until(() => /Version 1\.3\.0 is available\. Faster <b>lookups<\/b>/.test(fwText(ui)), 'banner with the notes');
+  assert.equal(ui.$('#fw-alert').querySelectorAll('b').length, 1, 'notes are text, not HTML');
+  fwBtn(ui, 'Update').click();
+  await until(() => lastReq(ui, 'POST', '/api/firmware'), 'install request');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/firmware').body, { action: 'install', version: '1.3.0' });
+  await until(() => /Updating the firmware: \d+%/.test(fwText(ui)), 'progress');
+  assert.equal(ui.$$('#fw-alert button').length, 0, 'cannot be started twice');
+  await until(() => /restarts with the new firmware/.test(fwText(ui)), 'restarting', 9000);
+  assert.ok(!ui.w.__reloaded, 'waits for the new firmware');
+  m.restart();
+  await until(() => ui.w.__reloaded, 'page reloaded', 5000);
+  close(ui);
+});
+
+test('firmware: on trial after the restart, then confirmed', async () => {
+  const ui = boot({ before: s => { s.fw.available = '1.3.0'; s.restart(); } }, '#settings');
+  await login(ui);
+  await until(() => /new firmware is being tested/.test(fwText(ui)), 'trial');
+  assert.ok(ui.$('#b-fw-check').disabled);
+  await until(() => /was updated to version 1\.3\.0/.test(fwText(ui)), 'confirmed', 9000);
+  assert.match(ui.$('#t-fw').textContent, /Installed1\.3\.0/);
+  fwBtn(ui, 'OK').click();
+  await until(() => fwText(ui) === '', 'closed');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/firmware').body, { action: 'seen' });
+  close(ui);
+});
+
+test('firmware: failed download and rollback are reported', async () => {
+  const ui = boot({}, '#settings');
+  const m = ui.mock.state;
+  m.fwFails = 'download';
+  Object.assign(m.fw, { available: '1.3.0' });
+  await login(ui);
+  await until(() => !ui.$('#b-fw-install').classList.contains('hidden'), 'button in the settings');
+  assert.equal(ui.$('#b-fw-install').textContent, 'Update to 1.3.0');
+  ui.$('#b-fw-install').click();
+  await until(() => /checksum/.test(ui.$('#toast').textContent), 'error', 9000);
+  assert.ok(ui.$('#toast').classList.contains('err'));
+  assert.match(ui.$('#fw-state').textContent, /not installed: .*checksum/);
+  assert.ok(fwBtn(ui, 'Update'), 'can be tried again');
+  m.fwFails = 'trial';
+  m.restart();
+  ui.w.dispatchEvent(new ui.w.Event('hashchange'));
+  await login(ui);
+  await until(() => /update to version 1\.3\.0 did not work here.*previous version is back/.test(fwText(ui)), 'rollback message');
+  close(ui);
+});
+
+test('firmware: check now, nothing new, USB only, later, daily check off', async () => {
+  const ui = boot({}, '#settings');
+  const m = ui.mock.state;
+  await login(ui);
+  await until(() => ui.$('#t-fw').textContent, 'card');
+  assert.match(ui.$('#t-fw').textContent, /not since the last start/);
+  assert.equal(ui.$('#fw-auto').checked, true);
+  m.published = null;
+  ui.$('#b-fw-check').click();
+  await until(() => ui.$('#fw-state').textContent === 'up to date', 'nothing new', 6000);
+  assert.ok(ui.$('#b-fw-install').classList.contains('hidden'));
+  assert.equal(fwText(ui), '');
+  m.published = { version: '2.0.0', notes: 'n', usb: true };
+  await until(() => !ui.$('#b-fw-check').disabled, 'idle');
+  ui.$('#b-fw-check').click();
+  await until(() => /2\.0\.0 is available.*over USB once/.test(fwText(ui)), 'USB only', 6000);
+  assert.equal(fwBtn(ui, 'Update'), undefined);
+  assert.ok(ui.$('#b-fw-install').classList.contains('hidden'));
+  fwBtn(ui, 'Later').click();
+  assert.equal(fwText(ui), '');
+  ui.$('#fw-auto').checked = false;
+  ui.$('#fw-auto').dispatchEvent(new ui.w.Event('change'));
+  await until(() => m.fwAuto === false, 'switched off');
+  assert.deepEqual(lastReq(ui, 'POST', '/api/firmware').body, { auto_check: false });
+  close(ui);
+});
+
+test('firmware: pre-releases are offered only when switched on', async () => {
+  const ui = boot({}, '#settings');
+  const m = ui.mock.state;
+  m.published = null;
+  m.publishedPre = { version: '1.4.0', notes: 'Try me.', usb: false };
+  await login(ui);
+  await until(() => ui.$('#t-fw').textContent, 'card');
+  assert.equal(ui.$('#fw-pre').checked, false, 'off by default');
+  ui.$('#b-fw-check').click();
+  await until(() => ui.$('#fw-state').textContent === 'up to date', 'full releases only', 6000);
+  assert.equal(fwText(ui), '');
+  await until(() => !ui.$('#b-fw-check').disabled, 'idle');
+  const toggle = on => { ui.$('#fw-pre').checked = on; ui.$('#fw-pre').dispatchEvent(new ui.w.Event('change')); };
+  toggle(true);
+  await until(() => /Pre-release 1\.4\.0 is available\. Try me\./.test(fwText(ui)), 'banner without another click', 6000);
+  assert.ok(m.requests.some(r => r.path === '/api/firmware' && r.body.allow_prerelease === true));
+  assert.equal(ui.$('#b-fw-install').textContent, 'Update to 1.4.0 (pre-release)');
+  assert.equal(ui.$('#fw-pre').checked, true);
+  await until(() => !ui.$('#b-fw-check').disabled, 'idle');
+  toggle(false);
+  await until(() => fwText(ui) === '' && ui.$('#b-fw-install').classList.contains('hidden'), 'withdrawn', 6000);
+  assert.equal(m.fwPre, false);
+  /* refused while an update runs: the box shows what is stored */
+  Object.assign(m.fw, { state: 'downloading', total: 1e12 });
+  toggle(true);
+  await until(() => /update is running/.test(ui.$('#toast').textContent), 'error');
+  await until(() => ui.$('#fw-pre').checked === false, 'box restored');
   close(ui);
 });
 

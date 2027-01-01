@@ -3,7 +3,8 @@
 # Run it after every change before calling the work done (see the esphole-dev
 # and esphole-testing skills).
 #
-#   tools/run_tests.sh            host C tests (ASan/UBSan) + API contract + init order + web UI tests
+#   tools/run_tests.sh            host C tests (ASan/UBSan) + API contract + init order + release tool
+#                                 + web UI tests
 #                                 + C3 and S3 firmware builds (no new warnings allowed)
 #   tools/run_tests.sh --quick    the same without the firmware builds (~1 min)
 #   tools/run_tests.sh --coverage also writes host/build/coverage.txt (+ HTML in host/build/cov/)
@@ -25,7 +26,7 @@ while [ $# -gt 0 ]; do
     --coverage) COVERAGE=1 ;;
     --device) DEVICE="$2"; shift ;;
     --password) PASSWORD="$2"; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
   shift
@@ -71,6 +72,7 @@ step "host unit tests (ASan/UBSan)" "$LOG_DIR/host.log" host_tests
 grep -E "checks, [0-9]+ failures" "$LOG_DIR/host.log" | tail -1 | sed 's/^/    /'
 step "API contract (firmware vs UI)" "$LOG_DIR/contract.log" python3 tools/check_api_contract.py
 step "start-up order (app_main)" "$LOG_DIR/init-order.log" python3 tools/check_init_order.py
+step "release tool (signatures)" "$LOG_DIR/release.log" python3 tools/test_release.py
 step "web UI tests (jsdom + mock)" "$LOG_DIR/web.log" web_tests
 grep -E "^# (pass|fail)" "$LOG_DIR/web.log" | tr '\n' ' ' | sed 's/^/    /'; echo
 if [ $COVERAGE = 1 ]; then
@@ -78,7 +80,7 @@ if [ $COVERAGE = 1 ]; then
   grep -E "^TOTAL" host/build/coverage.txt | sed 's/^/    /'
 fi
 if [ $QUICK = 0 ]; then
-  step "firmware build ESP32-C3" "$LOG_DIR/fw-build.log" fw_build build
+  step "firmware build ESP32-C3" "$LOG_DIR/fw-build.log" fw_build build -D IDF_TARGET=esp32c3
   grep -E "esphole.bin binary size" "$LOG_DIR/fw-build.log" | tail -1 | sed 's/^/    /'
   step "firmware build ESP32-S3" "$LOG_DIR/fw-build-s3.log" fw_build build-s3 -D SDKCONFIG=build-s3/sdkconfig -D IDF_TARGET=esp32s3
   grep -E "esphole.bin binary size" "$LOG_DIR/fw-build-s3.log" | tail -1 | sed 's/^/    /'

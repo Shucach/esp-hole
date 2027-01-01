@@ -1,10 +1,10 @@
 idf_component_register(
     SRCS "app_main.c" "config.c" "wifi_mgr.c" "time_sync.c" "storage.c"
-         "updater.c" "monitor.c" "console.c" "web.c"
+         "updater.c" "https.c" "fw_update.c" "monitor.c" "console.c" "web.c"
     INCLUDE_DIRS "."
     REQUIRES eh_core eh_app
     PRIV_REQUIRES nvs_flash esp_wifi esp_netif esp_event esp_http_client esp_http_server
-                  esp_partition mbedtls console esp_driver_gpio json lwip esp_timer
+                  esp_partition app_update bootloader_support mbedtls console esp_driver_gpio json lwip esp_timer
                   esp_app_format spi_flash esp_system espcoredump)
 
 # Web UI: gzip the static files at build time and link them into the firmware.

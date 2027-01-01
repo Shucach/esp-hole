@@ -38,7 +38,16 @@ static const char *TAG = "dns";
 #define TCP_SEND_MS 2000       /* a client takes its answer */
 #define TCP_EVICT_MS 500       /* all slots busy: a waiting client replaces an idle one */
 #define TCP_WAIT_SLICE_MS 500
-#define ROTATE_AFTER 512
+/* A new source port for upstream queries after so many queries or so long
+ * (guessing port and id at once is what makes forged answers hard). */
+#define ROTATE_AFTER 64
+#define ROTATE_MS 60000
+#define UP_PORT_MIN 10000
+#define UP_PORT_MAX 60000
+#define RESEND_MS 50            /* no memory to send (Wi-Fi queue full): try again after this */
+#define NUDGE_MS 400            /* a client asks again: so does the engine, if its last query is this old */
+#define UNSENT_MAX_MS 200       /* ... and after this, try another upstream (this one may not answer ARP) */
+#define RETRY_MIN_MS 300       /* a retry with less time left than this is pointless */
 
 #define PF_WHITELISTED 0x01
 /* Typical queries are 30-130 bytes; bigger ones get a heap buffer. */
@@ -67,6 +76,17 @@ void dns_engine_test_client_ip(uint32_t ip)
 }
 #define POLICY_IP(ip) (s_test_client_ip ? s_test_client_ip : (ip))
 static int s_udp_for_test = -1;
+/* Host tests only: so many upstream sends fail for lack of memory. */
+static volatile int s_test_send_fails;
+static volatile uint16_t s_test_fail_port; /* ... or all to this upstream port */
+void dns_engine_test_fail_port(uint16_t port)
+{
+    s_test_fail_port = port;
+}
+void dns_engine_test_send_fails(int n)
+{
+    s_test_send_fails = n;
+}
 /* Host tests only: the receive queue limit of the DNS socket. */
 int dns_engine_test_udp_queue(void)
 {
@@ -100,10 +120,15 @@ static plat_mutex_t *s_rl_lock;
 
 typedef struct {
     bool used;
+    bool unsent;        /* the last attempt did not leave the device */
     uint8_t pflags;
     uint8_t attempts;
     uint8_t tried;      /* bit mask of upstream indexes */
     uint8_t cur;        /* upstream of the last attempt */
+    uint8_t socks;      /* bit mask of s_upsock[] the query was sent from */
+    uint16_t leader;    /* 0, or 1 + index of the entry that asks the same: no upstream query of its own */
+    uint8_t cls;        /* query_class() */
+    bool rd;            /* the client's RD flag, for the answer */
     uint16_t client_id;
     uint16_t up_id;
     uint16_t client_port; /* network byte order */
@@ -111,15 +136,20 @@ typedef struct {
     uint16_t qlen;
     uint16_t q_end;
     uint32_t client_ip; /* network byte order */
+    uint32_t owner;     /* who the slot is charged to (= client_ip, tests can fake it) */
     int64_t start_ms;
-    int64_t sent_ms;
+    int64_t sent_ms;    /* start of the current attempt */
+    int64_t tx_ms;      /* last packet to an upstream (attempt or nudge) */
     uint8_t *query;     /* -> inline_q, or heap for rare big queries */
     uint8_t inline_q[PEND_INLINE];
 } pending_t;
 
 static pending_t *s_pend;
-static int s_udp = -1, s_upsock = -1;
+static int s_udp = -1;
+static int s_upsock[2] = {-1, -1}; /* the current one and the previous one until its queries are done */
+static int s_upcur;
 static uint32_t s_since_rotate;
+static int64_t s_rotated_ms;
 static uint8_t *s_rx, *s_tx;
 
 /* ------------------------------------------------------------------------ */
@@ -291,19 +321,22 @@ static bool up_usable(const dns_engine_cfg_t *c, int i)
     return c->upstream[i].ip != 0 && c->upstream[i].ip != s_own_ip;
 }
 
-static int pick_upstream(const dns_engine_cfg_t *c, uint8_t tried)
+/* Order: untried and up; up (a packet may have been lost); untried; any.
+ * `fresh`: an untried one, even if it is marked down, before a tried one. */
+static int pick_upstream(const dns_engine_cfg_t *c, uint8_t tried, bool fresh)
 {
     int64_t now = plat_ms();
     plat_mutex_lock(s_up_lock);
     int pick = -1;
-    for (int pass = 0; pass < 3 && pick < 0; pass++) {
+    for (int pass = 0; pass < 4 && pick < 0; pass++) {
         for (int i = 0; i < EH_DNS_MAX_UPSTREAMS; i++) {
             if (!up_usable(c, i)) {
                 continue;
             }
             bool is_tried = tried & (1u << i);
             bool down = s_up[i].down_until > now;
-            if ((pass == 0 && !is_tried && !down) || (pass == 1 && !is_tried) || pass == 2) {
+            if ((pass == 0 && !is_tried && !down) || (pass == 1 && !down && !fresh) || (pass == 2 && !is_tried) ||
+                pass == 3) {
                 pick = i;
                 break;
             }
@@ -586,7 +619,9 @@ static act_t evaluate(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t len,
     }
     bool blocking = dns_engine_blocking(NULL);
     *st = QS_FORWARDED;
-    if (blocking && q->name_plain) {
+    if (blocking && q->name_len) {
+        /* also for names with odd characters ('?' in q->name): no exact entry
+         * matches them, but the wildcard of a parent domain has to */
         bool wl = false;
         qstatus_t ps = policy_for_name(q->name, q->name_len, &wl);
         if (ps == QS_BLOCKED || ps == QS_BLOCKED_USER) {
@@ -630,9 +665,8 @@ static bool cname_cb(void *ctx, const uint8_t *pkt, size_t len, const dns_rr_t *
         return true;
     }
     char name[256];
-    bool plain = false;
-    int n = dns_read_name(pkt, len, rr->rdata_off, name, NULL, &plain);
-    if (n <= 0 || !plain) {
+    int n = dns_read_name(pkt, len, rr->rdata_off, name, NULL, NULL);
+    if (n <= 0) {
         return true;
     }
     qstatus_t s = policy_for_name(name, (size_t)n, NULL);
@@ -647,9 +681,8 @@ static bool cname_cb(void *ctx, const uint8_t *pkt, size_t len, const dns_rr_t *
  * Post-process an upstream answer for query q (client id in q->id).
  * Returns the buffer to send (resp itself or `out`), length in *olen.
  */
-static const uint8_t *process_answer(const dns_engine_cfg_t *c, const uint8_t *qpkt, const dns_query_t *q,
-                                     uint8_t *resp, size_t len, uint8_t *out, size_t cap, uint8_t pflags,
-                                     qstatus_t *st, size_t *olen)
+static uint8_t *process_answer(const dns_engine_cfg_t *c, const uint8_t *qpkt, const dns_query_t *q, uint8_t *resp,
+                               size_t len, uint8_t *out, size_t cap, uint8_t pflags, qstatus_t *st, size_t *olen)
 {
     *st = (pflags & PF_WHITELISTED) ? QS_ALLOWED : QS_FORWARDED;
     if (dns_walk(resp, len, NULL, NULL) != 0) {
@@ -714,9 +747,9 @@ static int make_udp(uint16_t port)
     if (s < 0) {
         return -1;
     }
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     if (port) {
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         /* Bounded queue: what does not fit is dropped at once (lwIP checks it
          * on arrival), it never waits. Each queued packet holds a Wi-Fi
          * receive buffer, so a flood of big packets would otherwise take the
@@ -737,6 +770,21 @@ static int make_udp(uint16_t port)
     return s;
 }
 
+/* Socket for upstream queries.  lwIP hands out ports one after the other, so
+ * the port is chosen here. */
+static int make_upstream_udp(void)
+{
+    for (int i = 0; i < 8; i++) {
+        int s = make_udp((uint16_t)(UP_PORT_MIN + plat_rand32() % (UP_PORT_MAX - UP_PORT_MIN)));
+        if (s >= 0) {
+            return s;
+        }
+    }
+    return -1;
+}
+
+/* Never waits: "no memory" mostly means that the address does not answer ARP,
+ * and waiting for it would let such a host hold up everybody else. */
 static void udp_send(const uint8_t *buf, size_t len, uint32_t ip, uint16_t port_n)
 {
     struct sockaddr_in a = {0};
@@ -763,6 +811,24 @@ static uint16_t unique_up_id(void)
     }
 }
 
+static ssize_t upstream_send(const pending_t *p, const struct sockaddr_in *a)
+{
+#ifndef ESP_PLATFORM
+    if (s_test_fail_port && a->sin_port == htons(s_test_fail_port)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    if (s_test_send_fails > 0) {
+        s_test_send_fails--;
+        errno = ENOMEM;
+        return -1;
+    }
+#endif
+    return sendto(s_upsock[s_upcur], p->query, p->qlen, 0, (const struct sockaddr *)a, sizeof(*a));
+}
+
+/* False: this upstream cannot be used.  A lack of buffers is not its fault:
+ * the query stays in the table and is sent again soon (check_timeouts). */
 static bool pend_send(const dns_engine_cfg_t *c, pending_t *p, int idx)
 {
     struct sockaddr_in a = {0};
@@ -771,27 +837,142 @@ static bool pend_send(const dns_engine_cfg_t *c, pending_t *p, int idx)
     a.sin_addr.s_addr = c->upstream[idx].ip;
     p->cur = (uint8_t)idx;
     p->tried |= (uint8_t)(1u << idx);
+    p->socks |= (uint8_t)(1u << s_upcur);
+    p->sent_ms = p->tx_ms = plat_ms();
+    ssize_t r = upstream_send(p, &a);
+    p->unsent = r < 0 && (errno == ENOMEM || errno == ENOBUFS || errno == EAGAIN);
+    if (p->unsent) {
+        return true;
+    }
     p->attempts++;
-    p->sent_ms = plat_ms();
     up_event(idx, 0, 0);
     qlog_count_event(0);
-    ssize_t r = sendto(s_upsock, p->query, p->qlen, 0, (struct sockaddr *)&a, sizeof(a));
     return r == (ssize_t)p->qlen;
 }
 
-static void pend_finish(pending_t *p, const uint8_t *reply, size_t len, const dns_query_t *q, qstatus_t st)
+static void pend_free(pending_t *p)
 {
-    if (reply && len) {
-        uint8_t *b = (uint8_t *)reply;
-        len = fit_udp(b, len, p->client_limit, p->q_end);
-        udp_send(b, len, p->client_ip, p->client_port);
-    }
-    qlog_add(p->client_ip, q ? q->name : "", q ? q->qtype : 0, st, elapsed_ms(p->start_ms));
     if (p->query != p->inline_q) {
         free(p->query);
     }
     p->query = NULL;
     p->used = false;
+}
+
+/* Answer one waiting client.  `reply` stays usable for the next one. */
+static void pend_finish(pending_t *p, uint8_t *reply, size_t len, const dns_query_t *q, qstatus_t st)
+{
+    if (len) {
+        uint8_t hdr[DNS_HDR_LEN];
+        memcpy(hdr, reply, sizeof(hdr));
+        dns_wr16(reply, p->client_id);
+        uint16_t fl = dns_rd16(reply + 2);
+        dns_wr16(reply + 2, (uint16_t)(p->rd ? fl | DNS_F_RD : fl & ~DNS_F_RD));
+        udp_send(reply, fit_udp(reply, len, p->client_limit, p->q_end), p->client_ip, p->client_port);
+        memcpy(reply, hdr, sizeof(hdr)); /* fit_udp() changes only the header */
+    }
+    qlog_add(p->client_ip, q->name, q->qtype, st, elapsed_ms(p->start_ms));
+    pend_free(p);
+}
+
+/* Answer the client of `p` and everybody who asked the same meanwhile. */
+static void pend_complete(pending_t *p, uint8_t *reply, size_t len, const dns_query_t *q, qstatus_t st)
+{
+    uint16_t me = (uint16_t)(p - s_pend + 1);
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        if (s_pend[i].used && s_pend[i].leader == me) {
+            pend_finish(&s_pend[i], reply, len, q, st);
+        }
+    }
+    pend_finish(p, reply, len, q, st);
+}
+
+/* Give up a slot without an answer (the client will ask again).  If others
+ * wait for the same answer, the first of them takes over the upstream query. */
+static void pend_drop(pending_t *p)
+{
+    uint16_t me = (uint16_t)(p - s_pend + 1), heir = 0;
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        pending_t *e = &s_pend[i];
+        if (!e->used || e->leader != me) {
+            continue;
+        }
+        if (!heir) {
+            heir = (uint16_t)(i + 1);
+            e->leader = 0;
+            e->up_id = p->up_id;
+            dns_wr16(e->query, e->up_id);
+            dns_wr16(e->query + 2, (uint16_t)(dns_rd16(e->query + 2) | DNS_F_RD));
+            e->attempts = p->attempts;
+            e->unsent = p->unsent;
+            e->tried = p->tried;
+            e->cur = p->cur;
+            e->socks = p->socks;
+            e->sent_ms = p->sent_ms;
+            e->tx_ms = p->tx_ms;
+        } else {
+            e->leader = heir;
+        }
+    }
+    pend_free(p);
+}
+
+static int pend_count(uint32_t owner)
+{
+    int n = 0;
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        n += s_pend[i].used && s_pend[i].owner == owner;
+    }
+    return n;
+}
+
+/* The table is full: a client that holds much less than the busiest one gets
+ * the oldest slot of that one, so nobody can keep all others out. */
+static pending_t *pend_steal(uint32_t owner)
+{
+    int mine = pend_count(owner), most = 0;
+    if (mine >= EH_DNS_MAX_PENDING / 2) {
+        return NULL; /* nobody can hold more */
+    }
+    uint32_t busiest = 0;
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        int n = s_pend[i].owner == busiest && most ? 0 : pend_count(s_pend[i].owner);
+        if (n > most) {
+            most = n;
+            busiest = s_pend[i].owner;
+        }
+    }
+    if (most <= mine + 1) {
+        return NULL;
+    }
+    pending_t *old = NULL;
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        pending_t *e = &s_pend[i];
+        if (e->used && e->owner == busiest && (!old || e->start_ms < old->start_ms)) {
+            old = e;
+        }
+    }
+    pend_drop(old);
+    return old;
+}
+
+/* The query that is on its way upstream with the same question and flags. */
+static pending_t *pend_same(const uint8_t *pkt, size_t len, uint16_t q_end, uint8_t cls)
+{
+    for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+        pending_t *e = &s_pend[i];
+        if (e->used && !e->leader && e->cls == cls && e->q_end == q_end &&
+            dns_same_question(e->query, e->qlen, pkt, len, q_end)) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* What besides the question decides about the answer (as in the cache key). */
+static uint8_t query_class(const dns_query_t *q)
+{
+    return (uint8_t)(((q->flags & DNS_F_CD) ? 1 : 0) | (q->has_edns ? 2 : 0) | (q->edns_do ? 4 : 0));
 }
 
 /* All attempts failed: stale answer or SERVFAIL. */
@@ -806,28 +987,45 @@ static void pend_fail(const dns_engine_cfg_t *c, pending_t *p)
         n = cache_get(p->query, &q, s_tx, EH_DNS_RX_BUF, true, &ef);
         if (n && (ef & CACHE_EF_CNAME_BLOCKED)) {
             n = reply_blocked(c, p->query, &q, s_tx, EH_DNS_RX_BUF);
-            pend_finish(p, s_tx, n, &q, QS_BLOCKED_CNAME);
+            pend_complete(p, s_tx, n, &q, QS_BLOCKED_CNAME);
             return;
         }
     }
     if (n) {
-        pend_finish(p, s_tx, n, &q, QS_STALE);
+        pend_complete(p, s_tx, n, &q, QS_STALE);
         return;
     }
     n = reply_simple(c, p->query, &q, s_tx, EH_DNS_RX_BUF, DNS_RCODE_SERVFAIL, false);
-    pend_finish(p, s_tx, n, &q, QS_SERVFAIL);
+    pend_complete(p, s_tx, n, &q, QS_SERVFAIL);
 }
 
 static bool pend_retry(const dns_engine_cfg_t *c, pending_t *p)
 {
-    if (p->attempts >= MAX_ATTEMPTS || elapsed_ms(p->start_ms) + c->upstream_timeout_ms > TOTAL_DEADLINE_MS) {
+    if (p->attempts >= MAX_ATTEMPTS || elapsed_ms(p->start_ms) + RETRY_MIN_MS > TOTAL_DEADLINE_MS) {
         return false;
     }
-    int idx = pick_upstream(c, p->tried);
+    int idx = pick_upstream(c, p->tried, p->attempts == MAX_ATTEMPTS - 1);
     if (idx < 0) {
         return false;
     }
     return pend_send(c, p, idx);
+}
+
+/* A client asks again, so probably a packet was lost: do not wait for the
+ * timeout.  Same id, next upstream; the schedule of the attempts stays. */
+static void pend_nudge(const dns_engine_cfg_t *c, pending_t *p)
+{
+    int64_t now = plat_ms(), sent = p->sent_ms;
+    int idx;
+    if (p->unsent || now - p->tx_ms < NUDGE_MS || (idx = pick_upstream(c, p->tried, false)) < 0) {
+        return;
+    }
+    uint8_t attempts = p->attempts, cur = p->cur;
+    pend_send(c, p, idx);
+    p->attempts = attempts;
+    p->cur = cur;
+    p->sent_ms = sent;
+    p->unsent = false;
 }
 
 static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t len, const struct sockaddr_in *from)
@@ -857,6 +1055,7 @@ static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t 
     for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
         pending_t *e = &s_pend[i];
         if (e->used && e->client_ip == cip && e->client_port == from->sin_port && e->client_id == q.id) {
+            pend_nudge(c, e->leader ? &s_pend[e->leader - 1] : e);
             return; /* client retransmission while we are still waiting */
         }
         if (!e->used && !p) {
@@ -864,9 +1063,14 @@ static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t 
         }
     }
     if (!p) {
-        qlog_count_event(2); /* overload: drop, the client will retry */
-        return;
+        qlog_count_event(2); /* overload: somebody's query is dropped, the client will retry */
+        p = pend_steal(POLICY_IP(cip));
+        if (!p) {
+            return;
+        }
     }
+    uint8_t cls = query_class(&q);
+    pending_t *same = pend_same(pkt, len, q.q_end, cls);
     memset(p, 0, offsetof(pending_t, inline_q));
     p->query = len <= PEND_INLINE ? p->inline_q : malloc(len);
     if (!p->query) {
@@ -878,6 +1082,9 @@ static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t 
     p->q_end = q.q_end;
     p->client_id = q.id;
     p->client_ip = cip;
+    p->owner = POLICY_IP(cip);
+    p->cls = cls;
+    p->rd = (q.flags & DNS_F_RD) != 0;
     p->client_port = from->sin_port;
     p->client_limit = q.has_edns ? q.edns_size : 512;
     p->pflags = pflags;
@@ -885,10 +1092,21 @@ static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t 
     if (q.has_edns && q.edns_size > EH_DNS_MAX_UDP) {
         dns_set_edns_size(p->query, q.opt_off, EH_DNS_MAX_UDP);
     }
+    if (same) {
+        /* Somebody waits for the same answer already: share it.  Several
+         * queries with one question would multiply the chance of a forged
+         * answer to hit an id. */
+        p->leader = (uint16_t)(same - s_pend + 1);
+        p->used = true;
+        pend_nudge(c, same);
+        return;
+    }
+    /* always recursive, as the answer may be shared (and is cached) for all */
+    dns_wr16(p->query + 2, (uint16_t)(dns_rd16(p->query + 2) | DNS_F_RD));
     p->up_id = unique_up_id();
     dns_wr16(p->query, p->up_id);
     p->used = true;
-    int idx = pick_upstream(c, 0);
+    int idx = pick_upstream(c, 0, false);
     if (idx < 0) {
         pend_fail(c, p);
         return;
@@ -899,7 +1117,8 @@ static void handle_client(const dns_engine_cfg_t *c, const uint8_t *pkt, size_t 
     }
 }
 
-static void handle_upstream(const dns_engine_cfg_t *c, uint8_t *buf, size_t len, const struct sockaddr_in *from)
+static void handle_upstream(const dns_engine_cfg_t *c, int sock, uint8_t *buf, size_t len,
+                            const struct sockaddr_in *from)
 {
     if (len < DNS_HDR_LEN || !(buf[2] & 0x80)) {
         return;
@@ -907,7 +1126,7 @@ static void handle_upstream(const dns_engine_cfg_t *c, uint8_t *buf, size_t len,
     uint16_t id = dns_rd16(buf);
     pending_t *p = NULL;
     for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
-        if (s_pend[i].used && s_pend[i].up_id == id) {
+        if (s_pend[i].used && !s_pend[i].leader && s_pend[i].up_id == id && (s_pend[i].socks & (1u << sock))) {
             p = &s_pend[i];
             break;
         }
@@ -933,18 +1152,21 @@ static void handle_upstream(const dns_engine_cfg_t *c, uint8_t *buf, size_t len,
             return;
         }
     } else {
-        up_event(ui, 1, elapsed_ms(p->sent_ms));
+        if (ui != p->cur && elapsed_ms(p->sent_ms) >= NUDGE_MS) {
+            up_event(p->cur, 2, 0); /* the other one answered after a nudge: this one would never time out */
+        }
+        up_event(ui, 1, elapsed_ms(p->tx_ms));
     }
     dns_query_t q;
     dns_parse_query(p->query, p->qlen, &q);
     q.id = p->client_id;
     qstatus_t st;
     size_t olen;
-    const uint8_t *r = process_answer(c, p->query, &q, buf, len, s_tx, EH_DNS_RX_BUF, p->pflags, &st, &olen);
+    uint8_t *r = process_answer(c, p->query, &q, buf, len, s_tx, EH_DNS_RX_BUF, p->pflags, &st, &olen);
     if (rcode == DNS_RCODE_SERVFAIL || rcode == DNS_RCODE_REFUSED) {
         st = QS_SERVFAIL;
     }
-    pend_finish(p, r, olen, &q, st);
+    pend_complete(p, r, olen, &q, st);
 }
 
 static void check_timeouts(const dns_engine_cfg_t *c)
@@ -952,7 +1174,26 @@ static void check_timeouts(const dns_engine_cfg_t *c)
     int64_t now = plat_ms();
     for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
         pending_t *p = &s_pend[i];
-        if (!p->used || now - p->sent_ms < (int64_t)c->upstream_timeout_ms) {
+        if (!p->used || p->leader) {
+            continue;
+        }
+        if (p->unsent) {
+            if (now - p->start_ms >= TOTAL_DEADLINE_MS) {
+                pend_fail(c, p);
+            } else if (now - p->sent_ms >= RESEND_MS) {
+                int idx = -1;
+                if (now - p->start_ms >= UNSENT_MAX_MS) {
+                    idx = pick_upstream(c, (uint8_t)(1u << p->cur), true);
+                }
+                if (!pend_send(c, p, idx < 0 ? p->cur : idx) && !pend_retry(c, p)) {
+                    pend_fail(c, p);
+                }
+            }
+            continue;
+        }
+        /* a retry may have less than the full timeout left */
+        if (now - p->sent_ms < (int64_t)c->upstream_timeout_ms &&
+            (p->attempts < 2 || now - p->start_ms < TOTAL_DEADLINE_MS)) {
             continue;
         }
         up_event(p->cur, 2, 0);
@@ -963,17 +1204,29 @@ static void check_timeouts(const dns_engine_cfg_t *c)
     }
 }
 
+/* New source port now and then.  Queries that are still waiting keep the
+ * previous socket, so steady traffic cannot hold the rotation up. */
 static void maybe_rotate(void)
 {
-    /* New source port now and then (makes blind spoofing harder). */
-    if (s_since_rotate < ROTATE_AFTER || dns_engine_pending() != 0) {
+    int prev = 1 - s_upcur;
+    if (s_upsock[prev] >= 0) {
+        for (int i = 0; i < EH_DNS_MAX_PENDING; i++) {
+            if (s_pend[i].used && (s_pend[i].socks & (1u << prev))) {
+                return;
+            }
+        }
+        close(s_upsock[prev]);
+        s_upsock[prev] = -1;
+    }
+    if (s_since_rotate < ROTATE_AFTER && (s_since_rotate == 0 || plat_ms() - s_rotated_ms < ROTATE_MS)) {
         return;
     }
-    int s = make_udp(0);
+    int s = make_upstream_udp();
     if (s >= 0) {
-        close(s_upsock);
-        s_upsock = s;
+        s_upsock[prev] = s;
+        s_upcur = prev;
         s_since_rotate = 0;
+        s_rotated_ms = plat_ms();
     }
 }
 
@@ -1002,8 +1255,13 @@ static void udp_task(void *arg)
         fd_set rf;
         FD_ZERO(&rf);
         FD_SET(s_udp, &rf);
-        FD_SET(s_upsock, &rf);
-        int maxfd = s_udp > s_upsock ? s_udp : s_upsock;
+        int maxfd = s_udp;
+        for (int i = 0; i < 2; i++) {
+            if (s_upsock[i] >= 0) {
+                FD_SET(s_upsock[i], &rf);
+                maxfd = s_upsock[i] > maxfd ? s_upsock[i] : maxfd;
+            }
+        }
         struct timeval tv = {0, 100 * 1000};
         int n = select(maxfd + 1, &rf, NULL, NULL, &tv);
         if (n < 0) {
@@ -1014,14 +1272,15 @@ static void udp_task(void *arg)
         } else if (n > 0) {
             struct sockaddr_in from;
             socklen_t fl;
-            if (FD_ISSET(s_upsock, &rf)) {
-                for (int k = 0; k < 16; k++) {
+            for (int i = 0; i < 2; i++) {
+                int us = s_upsock[i];
+                for (int k = 0; us >= 0 && FD_ISSET(us, &rf) && k < 16; k++) {
                     fl = sizeof(from);
-                    ssize_t len = recvfrom(s_upsock, s_rx, EH_DNS_RX_BUF, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+                    ssize_t len = recvfrom(us, s_rx, EH_DNS_RX_BUF, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
                     if (len <= 0) {
                         break;
                     }
-                    handle_upstream(&cfg, s_rx, (size_t)len, &from);
+                    handle_upstream(&cfg, i, s_rx, (size_t)len, &from);
                 }
             }
             if (FD_ISSET(s_udp, &rf)) {
@@ -1143,7 +1402,7 @@ static int tcp_connect(uint32_t ip, uint16_t port, int64_t deadline)
  * for the others.
  */
 static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_t qlen, uint8_t *resp, size_t cap,
-                          int client)
+                          int client, bool client_rd)
 {
     uint8_t tried = 0;
     int64_t end = plat_ms() + TCP_FORWARD_MS;
@@ -1155,7 +1414,7 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
         left = MAX_ATTEMPTS;
     }
     for (; left > 0; left--) {
-        int idx = pick_upstream(c, tried);
+        int idx = pick_upstream(c, tried, true);
         if (idx < 0 || (tried & (1u << idx))) {
             break;
         }
@@ -1186,7 +1445,11 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
             size_t todo = rlen;
             while (rel && todo) {
                 size_t n = todo < sizeof(chunk) ? todo : sizeof(chunk);
-                rel = io_full(s, chunk, n, true, end) && io_full(client, chunk, n, false, end);
+                rel = io_full(s, chunk, n, true, end);
+                if (rel && todo == rlen && !client_rd) {
+                    chunk[2] &= (uint8_t)~(DNS_F_RD >> 8); /* n is 256 here */
+                }
+                rel = rel && io_full(client, chunk, n, false, end);
                 todo -= n;
             }
             close(s);
@@ -1201,7 +1464,7 @@ static size_t tcp_forward(const dns_engine_cfg_t *c, const uint8_t *query, size_
 }
 
 /* Answer one query.  Returns false if the connection has to be closed. */
-static bool tcp_serve(const dns_engine_cfg_t *cfg, int fd, uint32_t cip, const uint8_t *qbuf, size_t qlen)
+static bool tcp_serve(const dns_engine_cfg_t *cfg, int fd, uint32_t cip, uint8_t *qbuf, size_t qlen)
 {
     const size_t out_cap = EH_DNS_MAX_QUERY + 256;
     uint8_t *resp = malloc(TCP_RESP_CAP);
@@ -1222,7 +1485,10 @@ static bool tcp_serve(const dns_engine_cfg_t *cfg, int fd, uint32_t cip, const u
         goto done;
     }
     if (act != ACT_REPLY) {
-        size_t rlen = tcp_forward(cfg, qbuf, qlen, resp, TCP_RESP_CAP, fd);
+        /* always recursive (see handle_client), the client gets its own flag back */
+        dns_wr16(qbuf + 2, (uint16_t)(q.flags | DNS_F_RD));
+        size_t rlen = tcp_forward(cfg, qbuf, qlen, resp, TCP_RESP_CAP, fd, (q.flags & DNS_F_RD) != 0);
+        dns_wr16(qbuf + 2, q.flags);
         if (rlen == TCP_RELAYED || rlen == TCP_BROKEN) {
             qlog_add(cip, q.name, q.qtype, QS_FORWARDED, elapsed_ms(t0));
             keep = rlen == TCP_RELAYED;
@@ -1230,6 +1496,9 @@ static bool tcp_serve(const dns_engine_cfg_t *cfg, int fd, uint32_t cip, const u
         }
         if (rlen && dns_same_question(resp, rlen, qbuf, qlen, q.q_end)) {
             r = process_answer(cfg, qbuf, &q, resp, rlen, out, out_cap, pflags, &st, &olen);
+            if (r == resp) {
+                dns_wr16(resp + 2, (uint16_t)((dns_rd16(resp + 2) & ~DNS_F_RD) | (q.flags & DNS_F_RD)));
+            }
         } else {
             uint8_t ef = 0;
             olen = (cfg->serve_stale && cfg->cache_enabled) ? cache_get(qbuf, &q, out, out_cap, true, &ef) : 0;
@@ -1417,8 +1686,9 @@ bool dns_engine_start(uint16_t port)
 #ifndef ESP_PLATFORM
     s_udp_for_test = s_udp;
 #endif
-    s_upsock = make_udp(0);
-    if (s_udp < 0 || s_upsock < 0) {
+    s_upsock[0] = make_upstream_udp();
+    s_rotated_ms = plat_ms();
+    if (s_udp < 0 || s_upsock[0] < 0) {
         PLOGE(TAG, "cannot bind UDP port %u (errno %d)", (unsigned)port, errno);
         return false;
     }

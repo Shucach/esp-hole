@@ -8,12 +8,12 @@ SRCS_CORE := $(CORE)/domain.c $(CORE)/bldb.c $(CORE)/dns_msg.c $(CORE)/rules.c \
              $(CORE)/dns_cache.c $(CORE)/qlog.c $(CORE)/gravity.c $(CORE)/dns_engine.c
 APP := ../components/eh_app
 SRCS_APP := $(APP)/settings.c $(APP)/settings_json.c $(APP)/jw.c $(APP)/json_in.c $(APP)/auth.c $(APP)/netutil.c \
-            $(APP)/upd_policy.c $(APP)/catalog.c $(APP)/ui_logic.c
+            $(APP)/upd_policy.c $(APP)/catalog.c $(APP)/ui_logic.c $(APP)/fw_policy.c
 # cJSON comes from ESP-IDF (same version as the firmware)
 IDF_PATH ?= $(HOME)/esp/esp-idf-v5.5.7
 CJSON := $(IDF_PATH)/components/json/cJSON
 TEST_SRCS := test_main.c test_util.c test_domain.c test_bldb.c test_dns.c test_gravity.c \
-             test_qlog.c test_engine.c test_edges.c test_app.c
+             test_qlog.c test_engine.c test_edges.c test_app.c test_fw.c
 COMMON := plat_host.c slot_mem.c
 BASE_CFLAGS := -std=gnu11 -g -Wall -Wextra -Wno-unused-parameter -I$(CORE)/include -I$(APP)/include \
                -I$(CJSON) -I.

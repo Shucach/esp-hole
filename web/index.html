@@ -30,6 +30,8 @@
 <main>
 <!-- needs a decision of the admin; shown on every page -->
 <div id="alert" class="alert hidden" role="alert"></div>
+<!-- new firmware, or how its installation ended -->
+<div id="fw-alert" class="alert info hidden" role="status"></div>
 
 <!-- login -->
 <section id="p-login" class="page hidden">
@@ -271,6 +273,19 @@
       </div>
     </div>
     <div class="col">
+      <div class="card">
+        <h3>Firmware</h3>
+        <table class="kv" id="t-fw"></table>
+        <p id="fw-notes" class="notes hidden"></p>
+        <div class="progress hidden" id="fw-prog"><div></div></div>
+        <div class="row wrap bar-end">
+          <button id="b-fw-install" class="hidden">Update</button>
+          <button class="secondary" id="b-fw-check">Check for updates</button>
+          <span id="fw-state" class="muted small" role="status"></span>
+        </div>
+        <label class="inline"><input type="checkbox" id="fw-auto"> Look for a new version once a day (at GitHub, nothing about this device is sent)</label>
+        <label class="inline"><input type="checkbox" id="fw-pre"> Offer pre-releases too (test versions, may be less stable)</label>
+      </div>
       <div class="card">
         <h3>Maintenance</h3>
         <div class="row wrap">

@@ -141,6 +141,8 @@ const char *upd_alert_name(uint8_t kind);
 
 /* Does the active database (db_valid) come from exactly the enabled sources? */
 bool upd_db_matches(const eh_settings_t *s, const cfg_srcmeta_t meta[EH_MAX_SOURCES], bool db_valid);
+/* Is any list switched on?  If not, there is nothing to update regularly. */
+bool upd_any_source(const eh_settings_t *s);
 
 /* Last time the lists were known to be current. */
 int64_t upd_last_good(int64_t db_built_at, const cfg_srcmeta_t meta[EH_MAX_SOURCES], int64_t last_ok);

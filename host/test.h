@@ -50,3 +50,4 @@ void test_qlog(void);
 void test_engine(void);
 void test_edges(void);
 void test_app(void);
+void test_fw(void);

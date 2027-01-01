@@ -8,8 +8,10 @@
  *   nx-*        NXDOMAIN + SOA          ttl5-*      A with TTL 5
  *   cname-*     CNAME cname-target.blocked.test + A
  *   cnameok-*   CNAME target.ok.test + A
+ *   cnameodd-*  CNAME x!y.wild.blocked.test + A
  *   big-*       ~1100 byte TXT (TC when the requester's limit is smaller)
  *   bigtcp-*    ~5000 byte TXT over TCP (TC over UDP)
+ *   flaky-*     every second query is dropped, starting with the first
  *   slow-*      answers after 300 ms
  *   spoof-*     forged answers (other port, wrong id, wrong question) first
  *   wrongq-*    only an answer with a different question
@@ -43,6 +45,8 @@
 
 void dns_engine_test_client_ip(uint32_t ip); /* host-only hook */
 int dns_engine_test_udp_queue(void);         /* host-only hook */
+void dns_engine_test_send_fails(int n);      /* host-only hook */
+void dns_engine_test_fail_port(uint16_t port); /* host-only hook */
 
 /* ---- fake upstream ------------------------------------------------------ */
 
@@ -51,8 +55,12 @@ typedef struct {
     int udp, tcp, spoof;
     uint16_t port;
     atomic_int dead;
+    atomic_int tcp_off; /* closes TCP connections at once */
     atomic_int count;
     atomic_int tcp_count;
+    atomic_int port_changes; /* source port of the queries */
+    atomic_int port_steps;   /* ... changed by less than 16 */
+    atomic_int last_rd;   /* RD flag of the last query */
     atomic_int last_edns; /* EDNS size of the last query, 0 = none */
     pthread_t th;
 } fake_up_t;
@@ -123,6 +131,10 @@ static size_t fake_answer(fake_up_t *u, const uint8_t *q, size_t ql, uint8_t *r,
     if (atomic_load(&u->dead) || pfx(n, "drop-") || (u->idx == 0 && pfx(n, "drop1-")) || pfx(n, "wrongq-")) {
         return 0;
     }
+    static int flaky[2];
+    if (pfx(n, "flaky-") && ++flaky[u->idx] % 2) {
+        return 0;
+    }
     if (pfx(n, "slow-")) {
         usleep(300 * 1000);
     }
@@ -146,9 +158,11 @@ static size_t fake_answer(fake_up_t *u, const uint8_t *q, size_t ql, uint8_t *r,
         return o + 5; /* truncated RR */
     }
     uint32_t ttl = pfx(n, "ttl5-") ? 5 : 300;
-    if (pfx(n, "cname-") || pfx(n, "cnameok-")) {
+    if (pfx(n, "cname-") || pfx(n, "cnameok-") || pfx(n, "cnameodd-")) {
         uint8_t tgt[64];
-        size_t tl = put_name(tgt, 0, pfx(n, "cname-") ? "cname-target.blocked.test" : "target.ok.test");
+        size_t tl = put_name(tgt, 0, pfx(n, "cname-")      ? "cname-target.blocked.test"
+                                       : pfx(n, "cnameodd-") ? "x!y.wild.blocked.test"
+                                                             : "target.ok.test");
         size_t t_off = o + 12;
         o = put_rr(r, o, 12, DNS_T_CNAME, ttl, tgt, (uint16_t)tl);
         uint8_t a4[4] = {9, 9, 9, 9};
@@ -196,7 +210,15 @@ static void fake_udp(fake_up_t *u)
     if (ql <= 0) {
         return;
     }
+    atomic_store(&u->last_rd, q[2] & 1);
     atomic_fetch_add(&u->count, 1);
+    static int last_port[2];
+    int port = ntohs(from.sin_port), diff = port - last_port[u->idx];
+    if (last_port[u->idx] && diff) {
+        atomic_fetch_add(&u->port_changes, 1);
+        atomic_fetch_add(&u->port_steps, diff > -16 && diff < 16);
+    }
+    last_port[u->idx] = port;
     dns_query_t pq;
     bool spoof = dns_parse_query(q, (size_t)ql, &pq) == 0 && pfx(pq.name, "spoof-");
     bool wrongq = dns_parse_query(q, (size_t)ql, &pq) == 0 && pfx(pq.name, "wrongq-");
@@ -240,6 +262,10 @@ static void fake_tcp(fake_up_t *u)
     if (fd < 0) {
         return;
     }
+    if (atomic_load(&u->tcp_off)) {
+        close(fd);
+        return;
+    }
     struct timeval tv = {2, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     uint8_t l[2], q[1500], r[8192];
@@ -249,6 +275,7 @@ static void fake_tcp(fake_up_t *u)
             break;
         }
         atomic_fetch_add(&u->tcp_count, 1);
+        atomic_store(&u->last_rd, q[2] & 1);
         size_t n = atomic_load(&u->dead) ? 0 : fake_answer(u, q, ql, r, sizeof(r), true);
         if (!n) {
             break;
@@ -588,6 +615,15 @@ static void t_blocking(void)
     CHECK_EQ_STR(a_of(r, n, NULL), "0.0.0.0");
     n = ask("x.y.wild.blocked.test", DNS_T_A, r);
     CHECK_EQ_STR(a_of(r, n, NULL), "0.0.0.0");
+    /* a name with odd characters is no way around it (as query or as CNAME target) */
+    n = ask("a!b.wild.blocked.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, n, NULL), "0.0.0.0");
+    n = ask("x.a b.wild.blocked.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, n, NULL), "0.0.0.0");
+    n = ask("cnameodd-1.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, n, NULL), "0.0.0.0");
+    CHECK_EQ_INT(last_status("cnameodd-1.test"), QS_BLOCKED_CNAME);
+    c0 += 1; /* forwarded to see the CNAME */
     n = ask("notwild.blocked.test", DNS_T_A, r);
     CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
     n = ask("sub.ads.blocked.test", DNS_T_A, r); /* exact entry only */
@@ -966,6 +1002,405 @@ static void t_upstream_failures(void)
     CHECK_EQ_INT(us[0].sent, 0); /* reset by a config change */
 }
 
+static int cl_open(void)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(s_port);
+    a.sin_addr.s_addr = LO;
+    struct timeval tv = {3, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    connect(s, (struct sockaddr *)&a, sizeof(a));
+    return s;
+}
+
+static void cl_send(int s, uint16_t id, const char *name, bool edns, uint16_t esize)
+{
+    uint8_t q[512];
+    size_t ql = mk_query(q, id, name, DNS_T_A, edns, esize);
+    send(s, q, ql, 0);
+}
+
+static int up_count(void)
+{
+    return atomic_load(&U[0].count) + atomic_load(&U[1].count);
+}
+
+static bool wait_pending(uint32_t n)
+{
+    for (int i = 0; i < 100 && dns_engine_pending() != n; i++) {
+        plat_sleep_ms(10);
+    }
+    return dns_engine_pending() == n;
+}
+
+/* Several clients ask the same at once; forged answers; source ports. */
+static void t_same_question(void)
+{
+    uint8_t r[1500];
+    int s[4];
+    cfg_reset();
+    s_cfg.upstream_timeout_ms = 1000;
+    cfg_push();
+    for (int i = 0; i < 4; i++) {
+        s[i] = cl_open();
+    }
+    /* one upstream query, everybody gets the answer with the own id */
+    int before = up_count();
+    for (int i = 0; i < 4; i++) {
+        cl_send(s[i], (uint16_t)(0x4000 + i), "slow-same.test", false, 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        ssize_t n = recv(s[i], r, sizeof(r), 0);
+        CHECK(n > 12);
+        CHECK_EQ_INT(dns_rd16(r), 0x4000 + i);
+        CHECK_EQ_STR(a_of(r, n > 0 ? (size_t)n : 0, NULL), "93.184.216.34");
+    }
+    CHECK_EQ_INT(up_count(), before + 1);
+    CHECK(wait_pending(0));
+
+    /* other spelling (0x20) or other flags: a query of its own */
+    before = up_count();
+    cl_send(s[0], 1, "slow-own.test", false, 0);
+    cl_send(s[1], 2, "slow-OWN.test", false, 0);
+    cl_send(s[2], 3, "slow-own.test", true, 1232);
+    cl_send(s[3], 4, "slow-own.test", true, 512); /* same as the one before, only the size differs */
+    for (int i = 0; i < 4; i++) {
+        ssize_t n = recv(s[i], r, sizeof(r), 0);
+        CHECK(n > 12);
+        CHECK_EQ_INT(dns_rd16(r), i + 1);
+        CHECK_EQ_INT(r[18] == 'O', i == 1);
+    }
+    CHECK_EQ_INT(up_count(), before + 3);
+
+    /* the RD flag alone makes no difference upstream; everybody gets the own one back */
+    uint8_t q[512];
+    before = up_count();
+    size_t rl = mk_query(q, 0x41, "slow-rd.test", DNS_T_A, false, 0);
+    q[2] &= 0xFE;
+    send(s[0], q, rl, 0);
+    plat_sleep_ms(30);
+    cl_send(s[1], 0x42, "slow-rd.test", false, 0);
+    for (int i = 0; i < 2; i++) {
+        ssize_t n = recv(s[i], r, sizeof(r), 0);
+        CHECK_EQ_STR(a_of(r, n > 0 ? (size_t)n : 0, NULL), "93.184.216.34");
+        CHECK_EQ_INT(r[2] & 1, i);
+    }
+    CHECK_EQ_INT(up_count(), before + 1);
+
+    /* the shared answer is cut for the client that takes less */
+    size_t ql = mk_query(q, 0x51, "hugeudp-share.test", DNS_T_TXT, true, 1232);
+    send(s[0], q, ql, 0);
+    ql = mk_query(q, 0x52, "hugeudp-share.test", DNS_T_TXT, true, 512);
+    send(s[1], q, ql, 0);
+    ssize_t n0 = recv(s[0], r, sizeof(r), 0);
+    CHECK(n0 > 1100 && !(r[2] & 0x02));
+    n0 = recv(s[1], r, sizeof(r), 0);
+    CHECK(n0 > 12 && n0 <= 512 && (r[2] & 0x02));
+    CHECK_EQ_INT(dns_rd16(r), 0x52);
+
+    /* nobody answers: everybody is told */
+    s_cfg.upstream_timeout_ms = 200;
+    cfg_push();
+    for (int i = 0; i < 4; i++) {
+        cl_send(s[i], (uint16_t)(0x60 + i), "drop-same.test", false, 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        CHECK(recv(s[i], r, sizeof(r), 0) > 0);
+        CHECK_EQ_INT(dns_rd16(r), 0x60 + i);
+        CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    }
+    CHECK(wait_pending(0));
+
+    /* three attempts within the total time, the last one may be shorter */
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    before = up_count();
+    int64_t t0 = plat_ms();
+    cl_send(s[0], 0x70, "drop-third.test", false, 0);
+    for (int i = 1; i <= 3; i++) {
+        for (int k = 0; k < 100 && up_count() < before + i; k++) {
+            plat_sleep_ms(10);
+        }
+        CHECK_EQ_INT(up_count(), before + i);
+        plat_sleep_ms(20);
+        plat_host_advance_ms(1510);
+    }
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    CHECK(plat_ms() - t0 < 5500);
+    CHECK_EQ_INT(up_count(), before + 3);
+
+    /* a packet to the upstream was lost: the client asks again after half a
+     * second, from a new port or the same one, and gets its answer then, not
+     * after the timeout */
+    cfg_reset(); /* forget which upstream is down */
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    before = up_count();
+    cl_send(s[0], 0x75, "drop1-nudge.test", false, 0);
+    for (int k = 0; k < 100 && up_count() < before + 1; k++) {
+        plat_sleep_ms(10);
+    }
+    cl_send(s[1], 0x76, "drop1-nudge.test", false, 0); /* too early to ask upstream again */
+    CHECK(wait_pending(2));
+    plat_sleep_ms(50);
+    CHECK_EQ_INT(up_count(), before + 1);
+    plat_host_advance_ms(420);
+    t0 = plat_ms();
+    cl_send(s[2], 0x77, "drop1-nudge.test", false, 0);
+    for (int i = 0; i < 3; i++) {
+        ssize_t n = recv(s[i], r, sizeof(r), 0);
+        CHECK_EQ_INT(dns_rd16(r), 0x75 + i);
+        CHECK_EQ_STR(a_of(r, n > 0 ? (size_t)n : 0, NULL), "93.184.216.34");
+    }
+    CHECK(plat_ms() - t0 < 500);
+    CHECK_EQ_INT(up_count(), before + 2);
+    cfg_reset(); /* forget which upstream is down */
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    before = up_count();
+    cl_send(s[0], 0x78, "drop1-nudge2.test", false, 0);
+    CHECK(wait_pending(1));
+    plat_sleep_ms(50);
+    plat_host_advance_ms(420);
+    cl_send(s[0], 0x78, "drop1-nudge2.test", false, 0);
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), 0);
+    CHECK_EQ_INT(up_count(), before + 2);
+    cfg_reset(); /* forget which upstream is down */
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    /* asking again and again does not use up the attempts */
+    before = up_count();
+    cl_send(s[0], 0x79, "drop-nudge3.test", false, 0);
+    CHECK(wait_pending(1));
+    plat_sleep_ms(50);
+    for (int i = 0; i < 9; i++) {
+        plat_host_advance_ms(420);
+        cl_send(s[0], 0x79, "drop-nudge3.test", false, 0);
+        plat_sleep_ms(30);
+        CHECK_EQ_INT(dns_engine_pending(), 1);
+    }
+    CHECK(up_count() > before + 3 && up_count() <= before + 12);
+    plat_host_advance_ms(1000);
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    CHECK(wait_pending(0));
+
+    /* the first upstream is dead and clients ask again after a second: it is
+     * marked down all the same, then it is not waited for */
+    cfg_reset();
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    atomic_store(&U[0].dead, 1);
+    for (int i = 0; i < 3; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "dead1-%d.test", i);
+        cl_send(s[0], (uint16_t)(0x200 + i), nm, false, 0);
+        CHECK(wait_pending(1));
+        plat_sleep_ms(30);
+        plat_host_advance_ms(1000);
+        cl_send(s[0], (uint16_t)(0x200 + i), nm, false, 0);
+        CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+        CHECK_EQ_INT(dns_rcode(r), 0);
+    }
+    dns_upstream_stat_t ud[EH_DNS_MAX_UPSTREAMS];
+    dns_engine_upstream_stats(ud);
+    CHECK(ud[0].down);
+    CHECK(!ud[1].down);
+    int dead0 = atomic_load(&U[0].count);
+    t0 = plat_ms();
+    ask("dead1-next.test", DNS_T_A, r);
+    CHECK(plat_ms() - t0 < 300);
+    /* one lost packet to the only one that works: asked again, not the dead one */
+    cl_send(s[0], 0x210, "flaky-1.test", false, 0);
+    CHECK(wait_pending(1));
+    plat_sleep_ms(30);
+    plat_host_advance_ms(1510);
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), 0);
+    CHECK_EQ_INT(atomic_load(&U[0].count), dead0);
+    /* a name that only gives errors does not get the working one marked down */
+    int alive0 = atomic_load(&U[1].count);
+    cl_send(s[0], 0x211, "servfail-one.test", false, 0);
+    CHECK(wait_pending(1));
+    plat_sleep_ms(50);
+    plat_host_advance_ms(1510);
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    CHECK_EQ_INT(atomic_load(&U[1].count), alive0 + 2);
+    dns_engine_upstream_stats(ud);
+    CHECK(!ud[1].down);
+    atomic_store(&U[0].dead, 0);
+    /* packets to the first one never leave (a host in the LAN that is off):
+     * the second one is asked soon */
+    cfg_reset();
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+    dns_engine_test_fail_port(U[0].port);
+    t0 = plat_ms();
+    size_t no = ask("noarp.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, no, NULL), "93.184.216.34");
+    CHECK(plat_ms() - t0 < 1000);
+    /* also when that one is marked down (it works again) */
+    dns_engine_test_fail_port(0);
+    cfg_reset();
+    s_cfg.upstream[0].port = U[1].port;
+    s_cfg.upstream[1].port = U[0].port;
+    cfg_push();
+    atomic_store(&U[0].dead, 1);
+    atomic_store(&U[1].dead, 1);
+    ask("bothdown.test", DNS_T_A, r);
+    ask("bothdown2.test", DNS_T_A, r);
+    ask("bothdown3.test", DNS_T_A, r);
+    atomic_store(&U[0].dead, 0);
+    atomic_store(&U[1].dead, 0);
+    dns_engine_upstream_stats(ud);
+    CHECK(ud[0].down && ud[1].down);
+    dns_engine_test_fail_port(U[1].port);
+    t0 = plat_ms();
+    no = ask("noarp2.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, no, NULL), "93.184.216.34");
+    CHECK(plat_ms() - t0 < 1000);
+    /* ... and the silent one is the only one that counts as up */
+    dns_engine_test_fail_port(0);
+    cfg_reset();
+    cfg_push();
+    atomic_store(&U[0].dead, 1);
+    for (int i = 0; i < 3; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "onedown%d.test", i);
+        ask(nm, DNS_T_A, r);
+    }
+    atomic_store(&U[0].dead, 0);
+    dns_engine_upstream_stats(ud);
+    CHECK(ud[0].down && !ud[1].down);
+    dns_engine_test_fail_port(U[1].port);
+    t0 = plat_ms();
+    no = ask("noarp3.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, no, NULL), "93.184.216.34");
+    CHECK(plat_ms() - t0 < 1000);
+    dns_engine_test_fail_port(0);
+    cfg_reset();
+    s_cfg.upstream_timeout_ms = 1500;
+    cfg_push();
+
+    /* no memory to send for a moment: a short delay, no SERVFAIL, and the
+     * upstream is not blamed for it */
+    dns_upstream_stat_t us0[EH_DNS_MAX_UPSTREAMS], us1[EH_DNS_MAX_UPSTREAMS];
+    dns_engine_upstream_stats(us0);
+    before = up_count();
+    dns_engine_test_send_fails(2);
+    size_t nf = ask("nomem-a.test", DNS_T_A, r);
+    CHECK_EQ_STR(a_of(r, nf, NULL), "93.184.216.34");
+    CHECK_EQ_INT(up_count(), before + 1);
+    dns_engine_upstream_stats(us1);
+    CHECK_EQ_INT(us1[0].sent + us1[1].sent, us0[0].sent + us0[1].sent + 1);
+    CHECK_EQ_INT(us1[0].errors + us1[1].errors, us0[0].errors + us0[1].errors);
+    /* for ever: SERVFAIL after the total time */
+    dns_engine_test_send_fails(1000000);
+    cl_send(s[0], 0x71, "nomem-b.test", false, 0);
+    CHECK(wait_pending(1));
+    plat_host_advance_ms(4600);
+    CHECK(recv(s[0], r, sizeof(r), 0) > 0);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    dns_engine_test_send_fails(0);
+    CHECK_EQ_INT(up_count(), before + 1);
+
+    /* the source port changes under steady load too, not to a neighbour */
+    s_cfg.upstream_timeout_ms = 4000;
+    cfg_push();
+    int c0 = atomic_load(&U[0].port_changes) + atomic_load(&U[1].port_changes);
+    int st0 = atomic_load(&U[0].port_steps) + atomic_load(&U[1].port_steps);
+    cl_send(s[0], 0x80, "drop-hold1.test", false, 0);
+    for (int i = 0; i < 200; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "port%d.test", i);
+        size_t n = ask(nm, DNS_T_A, r);
+        CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    }
+    CHECK(dns_engine_pending() == 1);
+    CHECK(atomic_load(&U[0].port_changes) + atomic_load(&U[1].port_changes) > c0);
+    /* and after a minute with few queries */
+    plat_host_advance_ms(5000);
+    CHECK(wait_pending(0));
+    plat_sleep_ms(250);
+    ask("port-a.test", DNS_T_A, r);
+    int c1 = atomic_load(&U[0].port_changes) + atomic_load(&U[1].port_changes);
+    plat_host_advance_ms(61 * 1000);
+    plat_sleep_ms(250);
+    ask("port-b.test", DNS_T_A, r);
+    CHECK_EQ_INT(atomic_load(&U[0].port_changes) + atomic_load(&U[1].port_changes), c1 + 1);
+    CHECK(atomic_load(&U[0].port_steps) + atomic_load(&U[1].port_steps) <= st0 + 1); /* by chance: 1 in 1500 */
+    for (int i = 0; i < 4; i++) {
+        close(s[i]);
+    }
+    cfg_reset();
+}
+
+/* One client fills the table of waiting queries: others are still served. */
+static void t_fair_table(void)
+{
+    uint8_t r[1500];
+    qstats_t a, b;
+    cfg_reset();
+    s_cfg.upstream_timeout_ms = 3000;
+    cfg_push();
+    int s1 = cl_open(), s2 = cl_open();
+    dns_engine_test_client_ip(inet_addr("192.168.1.66"));
+    cl_send(s1, 1, "drop-shared.test", false, 0); /* the oldest one, and somebody else waits for it too */
+    CHECK(wait_pending(1));
+    dns_engine_test_client_ip(inet_addr("192.168.1.77"));
+    uint8_t q[512];
+    size_t ql = mk_query(q, 2, "drop-shared.test", DNS_T_A, false, 0);
+    q[2] &= 0xFE; /* without RD: must not go upstream like that when it takes over */
+    send(s2, q, ql, 0);
+    CHECK(wait_pending(2));
+    dns_engine_test_client_ip(inet_addr("192.168.1.66"));
+    for (int i = 0; i < EH_DNS_MAX_PENDING - 2; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "drop-fill%d.test", i);
+        cl_send(s1, (uint16_t)(100 + i), nm, false, 0);
+        CHECK(wait_pending((uint32_t)(3 + i))); /* the receive queue of the engine is short */
+    }
+    CHECK(wait_pending(EH_DNS_MAX_PENDING));
+    qlog_get_stats(&a);
+    /* the same client: no slot left */
+    cl_send(s1, 0x999, "full-same.test", false, 0);
+    plat_sleep_ms(100);
+    qlog_get_stats(&b);
+    CHECK_EQ_INT(b.dropped_overload, a.dropped_overload + 1);
+    CHECK_EQ_INT(dns_engine_pending(), EH_DNS_MAX_PENDING);
+    /* another one takes the oldest slot of the first */
+    dns_engine_test_client_ip(inet_addr("192.168.1.88"));
+    for (int i = 0; i < 5; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "full-other%d.test", i);
+        size_t n = ask(nm, DNS_T_A, r);
+        CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    }
+    CHECK_EQ_INT(dns_engine_pending(), EH_DNS_MAX_PENDING - 1);
+    dns_engine_test_client_ip(0);
+    /* the query of the evicted client lives on for the one who asked the same */
+    atomic_store(&U[0].last_rd, -1);
+    atomic_store(&U[1].last_rd, -1);
+    plat_host_advance_ms(3050);
+    plat_sleep_ms(250);
+    CHECK(atomic_load(&U[0].last_rd) == 1 || atomic_load(&U[1].last_rd) == 1);
+    CHECK(atomic_load(&U[0].last_rd) != 0 && atomic_load(&U[1].last_rd) != 0);
+    plat_host_advance_ms(1600);
+    ssize_t n = recv(s2, r, sizeof(r), 0);
+    CHECK(n > 0);
+    CHECK_EQ_INT(dns_rd16(r), 2);
+    CHECK_EQ_INT(dns_rcode(r), DNS_RCODE_SERVFAIL);
+    CHECK(wait_pending(0));
+    close(s1);
+    close(s2);
+    cfg_reset();
+}
+
 static void t_malformed_and_limits(void)
 {
     uint8_t q[600], r[1500];
@@ -1087,6 +1522,7 @@ static void t_malformed_and_limits(void)
         snprintf(nm, sizeof(nm), "ovl%d.test", i);
         ql = mk_query(q, (uint16_t)(1000 + i), nm, DNS_T_A, false, 0);
         sendto(s, q, ql, 0, (struct sockaddr *)&a, sizeof(a));
+        plat_sleep_ms(1); /* fill the table, not the engine's receive queue */
     }
     plat_sleep_ms(100);
     CHECK(dns_engine_pending() > 0);
@@ -1168,6 +1604,48 @@ static void t_tcp(void)
     s = tcp_open();
     n = tcp_ask(s, "tcp-failover.test", DNS_T_A, r, sizeof(r));
     CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    close(s);
+
+    /* the one that is up does not talk TCP, the other is marked down: it is asked */
+    cfg_reset();
+    cfg_push();
+    atomic_store(&U[0].dead, 1);
+    for (int i = 0; i < 3; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "tcp-down%d.test", i);
+        ask(nm, DNS_T_A, r);
+    }
+    dns_upstream_stat_t us[EH_DNS_MAX_UPSTREAMS];
+    dns_engine_upstream_stats(us);
+    CHECK(us[0].down && !us[1].down);
+    atomic_store(&U[0].dead, 0);
+    atomic_store(&U[1].tcp_off, 1);
+    s = tcp_open();
+    n = tcp_ask(s, "tcp-second.test", DNS_T_A, r, sizeof(r));
+    CHECK_EQ_STR(a_of(r, n, NULL), "93.184.216.34");
+    atomic_store(&U[1].tcp_off, 0);
+    /* without RD: recursive upstream, the client's flag in the answer */
+    uint8_t q[128];
+    size_t ql = mk_query(q + 2, 0x5151, "tcp-rd.test", DNS_T_A, false, 0);
+    dns_wr16(q, (uint16_t)ql);
+    q[4] &= 0xFE;
+    atomic_store(&U[0].last_rd, -1);
+    atomic_store(&U[1].last_rd, -1);
+    send(s, q, ql + 2, 0);
+    CHECK(rd_full(s, q, 2) && dns_rd16(q) < sizeof(r) && rd_full(s, r, dns_rd16(q)));
+    CHECK_EQ_INT(r[2] & 1, 0);
+    CHECK_EQ_INT(dns_rcode(r), 0);
+    CHECK(atomic_load(&U[0].last_rd) == 1 || atomic_load(&U[1].last_rd) == 1);
+    /* the same for a big answer that is relayed */
+    ql = mk_query(q + 2, 0x5252, "bigtcp-rd.test", DNS_T_TXT, false, 0);
+    dns_wr16(q, (uint16_t)ql);
+    q[4] &= 0xFE;
+    send(s, q, ql + 2, 0);
+    CHECK(rd_full(s, q, 2) && dns_rd16(q) > 5000 && dns_rd16(q) < sizeof(r) && rd_full(s, r, dns_rd16(q)));
+    CHECK_EQ_INT(dns_rd16(r), 0x5252);
+    CHECK_EQ_INT(r[2] & 1, 0);
+    n = tcp_ask(s, "bigtcp-rd2.test", DNS_T_TXT, r, sizeof(r));
+    CHECK(n > 5000 && (r[2] & 1));
     close(s);
 
     /* TCP disabled: connection is closed without an answer */
@@ -1352,6 +1830,8 @@ void test_engine(void)
     t_cname();
     t_local();
     t_upstream_failures();
+    t_same_question();
+    t_fair_table();
     t_malformed_and_limits();
     t_tcp();
     t_tcp_slow();
